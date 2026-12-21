@@ -161,7 +161,7 @@ class WindowsBrowser:
         # --- вкладки (Dock=Fill добавляем ПЕРВЫМ — порядок z-order) ---
         self.tabs = WF.TabControl()
         self.tabs.Dock = WF.DockStyle.Fill
-        self.tabs.Padding = Point(10, 6)
+        self.tabs.Padding = WF.Padding(10)      # Padding-структура, не Point
         self.tabs.MouseClick += self._on_tabs_mouse
         self.tabs.SelectedIndexChanged += lambda *a: self._sync_chrome()
 

@@ -118,6 +118,7 @@ class LinuxBrowser:
             print(f"[downloads] недоступно: {e}", file=sys.stderr)
 
         # --- начальные вкладки ---
+        opened = False
         if self.smoke_url:
             # smoke-режим (CI): одна вкладка с тестовым URL, без сети
             self.add_tab(self.smoke_url)
