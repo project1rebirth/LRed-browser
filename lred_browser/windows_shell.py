@@ -299,13 +299,24 @@ class WindowsBrowser:
                 self._history.add(str(sender.Source), self._doc_title(sender))
         except Exception:
             pass
-        # smoke: страница догрузилась — сверяем заголовок (JS успеет за 1.5с)
+        # smoke: страница догрузилась — сверяем заголовок с ретраями
+        # (заголовок может дозреть позже завершения навигации)
         if self._smoke[0] and not self._smoke_done \
                 and str(sender.Source).startswith(self._smoke[0]):
             self._smoke_done = True
             self._smoke_check_wv = sender
+            self._smoke_tries = 0
+            try:
+                status = str(getattr(e, "WebErrorStatus", "?"))
+                print(f"[smoke] nav done: source={sender.Source} "
+                      f"IsSuccess={e.IsSuccess} err={status} "
+                      f"title={self._doc_title(sender)!r} "
+                      f"core={getattr(sender, 'CoreWebView2', None) is not None}",
+                      file=sys.stderr)
+            except Exception:
+                pass
             t = WF.Timer()
-            t.Interval = 1500
+            t.Interval = 1000
             t.Tick += self._on_smoke_check
             t.Start()
             self._smoke_timer = t
@@ -501,19 +512,25 @@ class WindowsBrowser:
     # ------------------------------------------------------------ smoke (CI)
 
     def _on_smoke_check(self, *a):
+        self._smoke_tries += 1
+        title = self._doc_title(self._smoke_check_wv)
+        if self._smoke[1] in title:
+            self._smoke_timer.Stop()
+            self._watchdog.Stop()
+            print(f"SMOKE OK: заголовок = {title!r}")
+            self._exit_code = 0
+            self.form.Close()
+            return
+        if self._smoke_tries < 10:
+            return                      # заголовок ещё не дозрел — ждём дальше
         try:
             self._smoke_timer.Stop()
             self._watchdog.Stop()
         except Exception:
             pass
-        title = self._doc_title(self._smoke_check_wv)
-        if self._smoke[1] in title:
-            print(f"SMOKE OK: заголовок = {title!r}")
-            self._exit_code = 0
-        else:
-            print(f"SMOKE FAIL: заголовок {title!r} не содержит "
-                  f"{self._smoke[1]!r}", file=sys.stderr)
-            self._exit_code = 1
+        print(f"SMOKE FAIL: заголовок {title!r} не содержит "
+              f"{self._smoke[1]!r} (попыток: {self._smoke_tries})", file=sys.stderr)
+        self._exit_code = 1
         self.form.Close()
 
     def _on_smoke_timeout(self, *a):
