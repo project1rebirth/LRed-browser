@@ -1,0 +1,527 @@
+# -*- coding: utf-8 -*-
+"""LRed Browser — оболочка Windows: WinForms + WebView2 (Chromium evergreen).
+
+WebView2 — системный движок от Microsoft: ставится/обновляется через
+Windows Update, поэтому JS-движок всегда свежий и сайты НЕ ломаются от
+устаревшего рантайма между релизами браузера (главная болезнь браузеров
+со вшитым Chromium). Хост тонкий: никакого своего движка.
+
+DLL движка лежат в libs/ (MIT, Microsoft.Web.WebView2 SDK) — репозиторий
+самодостаточен, NuGet на машине пользователя не нужен.
+
+Потоковая модель: WinForms требует STA-поток, а главный поток Python — MTA.
+Поэтому run() поднимает отдельный STA-поток, и ВЕСЬ UI (включая таймеры)
+создаётся уже в нём; главный поток ждёт Join и возвращает код выхода.
+
+Возможности и горячие клавиши — зеркально Linux-оболочке: вкладки
+(Ctrl+T/W/Tab, средний клик по корешку = закрыть), омнибокс (Ctrl+L),
+Alt+←/→, F5, Esc, Ctrl+D закладка, Ctrl+±/0 зум (Ctrl+колесо обрабатывает
+сам WebView2), загрузки — штатная панель WebView2, сессия/история/закладки
+— общее ядро lred_browser (портативно, data/ рядом с приложением).
+
+--smoke для CI: грузим URL, сверяем заголовок с маркером, exit 0/1/2.
+"""
+import os
+import sys
+
+# --- .NET: DLL из libs/ (SDK WebView2 + нативный загрузчик) ---
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LIBS = os.path.join(os.path.dirname(_HERE), "libs")
+if os.path.isdir(_LIBS):
+    if _LIBS not in sys.path:
+        sys.path.append(_LIBS)              # управляемые DLL обёрток
+    # нативный WebView2Loader.dll ищется загрузчиком Windows в PATH —
+    # добавляем libs/ ДО первого обращения к движку
+    if _LIBS not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _LIBS + os.pathsep + os.environ.get("PATH", "")
+    try:
+        os.add_dll_directory(_LIBS)         # Python 3.8+: надёжнее PATH
+    except (AttributeError, OSError):
+        pass
+
+try:
+    import clr
+except ImportError as e:
+    raise SystemExit(
+        "LRed Browser (Windows) требует pythonnet: pip install pythonnet\n"
+        f"подробности: {e}"
+    )
+
+clr.AddReference("System")
+clr.AddReference("System.Windows.Forms")
+clr.AddReference("System.Drawing")
+try:
+    clr.AddReference("Microsoft.Web.WebView2.Core")
+    clr.AddReference("Microsoft.Web.WebView2.WinForms")
+except Exception as e:
+    raise SystemExit(
+        f"DLL WebView2 не найдены в {_LIBS}: {e}\n"
+        "Они лежат в репозитории (libs/) — запустите из корня проекта."
+    )
+
+import System.Drawing                                   # noqa: E402
+import System.Threading                                 # noqa: E402
+import System.Windows.Forms as WF                       # noqa: E402
+from System import Uri                                  # noqa: E402
+from System.Drawing import Point, Size                  # noqa: E402
+from Microsoft.Web.WebView2.WinForms import WebView2    # noqa: E402
+
+from . import bookmarks as bookmarks_mod                # noqa: E402
+from . import history as history_mod                    # noqa: E402
+from . import omnibox as omnibox_mod                    # noqa: E402
+from . import paths                                      # noqa: E402
+from . import session as session_mod                    # noqa: E402
+from . import settings as settings_mod                  # noqa: E402
+
+ZOOM_STEP = 0.1
+ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
+
+
+class WindowsBrowser:
+    """Конструктор лёгкий (только параметры): весь WinForms-UI строится
+    в run() на STA-потоке — см. docstring модуля."""
+
+    def __init__(self, urls=None, smoke=None, screenshot=None):
+        self._urls = urls
+        self._smoke = smoke or (None, None)
+        self._exit_code = 0
+        # объекты UI (создаются в _build):
+        self.form = None
+        self.tabs = None
+        self.omnibox = None
+        self.bm_bar = None
+        self.btn_back = self.btn_fwd = self.btn_reload = None
+        self.btn_home = self.btn_star = None
+        self.timer = None
+        self._bookmarks = None
+        self._history = None
+        self._settings = None
+        self._tt = None
+        self._smoke_wv = None
+        self._smoke_done = False
+
+    # ================================================================ запуск
+
+    def run(self):
+        """STA-поток с UI; возврат кода выхода для --smoke."""
+        t = System.Threading.Thread(
+            System.Threading.ThreadStart(self._sta_main))
+        t.SetApartmentState(System.Threading.ApartmentState.STA)
+        t.Start()
+        t.Join()
+        return self._exit_code
+
+    def _sta_main(self):
+        try:
+            WF.Application.EnableVisualStyles()
+            self._build()
+            WF.Application.Run(self.form)
+        except Exception as e:
+            print(f"[fatal] {e}", file=sys.stderr)
+            self._exit_code = 3
+
+    # ================================================================ сборка UI
+
+    def _build(self):
+        self._settings = settings_mod.load(paths.data_dir())
+        self._bookmarks = bookmarks_mod.Bookmarks.load(paths.data_dir())
+        self._history = history_mod.History.load(
+            paths.data_dir(), self._settings["history_limit"])
+
+        self.form = WF.Form()
+        self.form.Text = "LRed Browser"
+        self.form.Size = Size(1180, 800)
+        self.form.StartPosition = WF.FormStartPosition.CenterScreen
+        self.form.KeyPreview = True
+        self.form.KeyDown += self._on_key
+        self.form.FormClosed += self._on_form_closed
+
+        # --- тулбар ---
+        bar = WF.Panel()
+        bar.Dock = WF.DockStyle.Top
+        bar.Height = 40
+        self.btn_back = self._btn(bar, "←", "Назад (Alt+←)", self._on_back, 8)
+        self.btn_fwd = self._btn(bar, "→", "Вперёд (Alt+→)", self._on_fwd, 46)
+        self.btn_reload = self._btn(bar, "⟳", "Обновить (F5)", self._on_reload, 84)
+        self.btn_home = self._btn(bar, "⌂", "Домашняя страница", self._on_home, 122)
+        self.btn_star = self._btn(bar, "☆", "Закладка (Ctrl+D)", self._on_star, 1050)
+        self.btn_tab = self._btn(bar, "+", "Новая вкладка (Ctrl+T)",
+                                 lambda *a: self.add_tab(), 1088)
+        self.omnibox = WF.TextBox()
+        self.omnibox.SetBounds(162, 8, 872, 24)
+        self.omnibox.KeyDown += self._on_omnibox_key
+        bar.Controls.Add(self.omnibox)
+
+        # --- панель закладок ---
+        self.bm_bar = WF.Panel()
+        self.bm_bar.Dock = WF.DockStyle.Top
+        self.bm_bar.Height = 30
+        self.bm_bar.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
+
+        # --- вкладки (Dock=Fill добавляем ПЕРВЫМ — порядок z-order) ---
+        self.tabs = WF.TabControl()
+        self.tabs.Dock = WF.DockStyle.Fill
+        self.tabs.Padding = Point(10, 6)
+        self.tabs.MouseClick += self._on_tabs_mouse
+        self.tabs.SelectedIndexChanged += lambda *a: self._sync_chrome()
+
+        self.form.Controls.Add(self.tabs)
+        self.form.Controls.Add(self.bm_bar)
+        self.form.Controls.Add(bar)
+
+        # --- начальные вкладки ---
+        smoke_url, smoke_marker = self._smoke
+        if smoke_url:
+            # smoke-режим (CI): одна вкладка с тестовым URL, без сети
+            self.add_tab(smoke_url)
+            self._smoke_wv = self._active_webview()
+            watchdog = WF.Timer()
+            watchdog.Interval = 60000        # первый старт движка небыстрый
+            watchdog.Tick += self._on_smoke_timeout
+            watchdog.Start()
+            self._watchdog = watchdog
+        elif self._urls:
+            for u in self._urls:
+                self.add_tab(u)
+        elif self._settings["session_restore"]:
+            sess = session_mod.Session.load(paths.data_dir())
+            if not sess.empty:
+                for t in sess.tabs:
+                    self.add_tab(t.get("url"))
+                self.tabs.SelectedIndex = min(sess.active,
+                                              self.tabs.TabPages.Count - 1)
+            else:
+                self.add_tab(self._settings["homepage"])
+        else:
+            self.add_tab(self._settings["homepage"])
+
+        self._rebuild_bookmarks_bar()
+
+        # таймер синка хрома
+        self.timer = WF.Timer()
+        self.timer.Interval = 700
+        self.timer.Tick += lambda *a: self._sync_chrome()
+        self.timer.Start()
+
+    # ------------------------------------------------------------ UI-хелперы
+
+    def _btn(self, parent, text, tooltip, cb, x):
+        b = WF.Button()
+        b.Text = text
+        b.SetBounds(x, 6, 34, 28)
+        b.FlatStyle = WF.FlatStyle.Flat
+        b.FlatAppearance.BorderSize = 0
+        b.TabStop = False
+        b.MouseHover += lambda *a: self._tooltip(b, tooltip)
+        b.Click += cb
+        parent.Controls.Add(b)
+        return b
+
+    def _tooltip(self, ctrl, text):
+        try:
+            if self._tt is None:
+                self._tt = WF.ToolTip()
+            self._tt.SetToolTip(ctrl, text)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ вкладки
+
+    def add_tab(self, url=None, focus=True):
+        page = WF.TabPage("Новая вкладка")
+        wv = WebView2()
+        wv.Dock = WF.DockStyle.Fill
+        page.Controls.Add(wv)
+        self.tabs.TabPages.Add(page)
+        self._wire(wv)
+        if url:
+            try:
+                wv.Source = Uri(url)
+            except Exception as e:
+                print(f"[tab] некорректный URL {url}: {e}", file=sys.stderr)
+        if focus:
+            self.tabs.SelectedIndex = self.tabs.TabPages.Count - 1
+        return wv
+
+    def _wire(self, wv):
+        wv.NavigationCompleted += self._on_nav_completed
+        wv.CoreWebView2InitializationCompleted += self._on_core_ready
+
+    def _active_webview(self):
+        page = self.tabs.SelectedTab
+        if page is None or page.Controls.Count == 0:
+            return None
+        for ctrl in page.Controls:
+            if isinstance(ctrl, WebView2):
+                return ctrl
+        return None
+
+    def _close_tab(self, page):
+        self.tabs.TabPages.Remove(page)
+        if self.tabs.TabPages.Count == 0:
+            self.add_tab(self._settings["homepage"])
+
+    def _on_tabs_mouse(self, sender, e):
+        """Средний клик по корешку = закрыть вкладку."""
+        if e.Button != WF.MouseButtons.Middle:
+            return
+        for i in range(self.tabs.TabPages.Count):
+            if self.tabs.GetTabRect(i).Contains(e.Location):
+                self._close_tab(self.tabs.TabPages[i])
+                return
+
+    # ------------------------------------------------------------ события WebView2
+
+    def _on_core_ready(self, sender, e):
+        """Ядро готово: window.open → новая вкладка вместо отдельного окна."""
+        try:
+            if e.IsSuccess and sender.CoreWebView2 is not None:
+                sender.CoreWebView2.NewWindowRequested += self._on_new_window
+        except Exception as ex:
+            print(f"[core] init: {ex}", file=sys.stderr)
+
+    def _on_new_window(self, sender, args):
+        try:
+            args.Handled = True
+            self.add_tab(str(args.Uri))
+        except Exception as ex:
+            print(f"[new-window] {ex}", file=sys.stderr)
+
+    def _on_nav_completed(self, sender, e):
+        page = self._page_of(sender)
+        if page is not None:
+            try:
+                page.Text = sender.DocumentTitle or page.Text
+            except Exception:
+                pass
+        try:
+            if e.IsSuccess:
+                self._history.add(str(sender.Source), self._doc_title(sender))
+        except Exception:
+            pass
+        # smoke: страница догрузилась — сверяем заголовок (JS успеет за 1.5с)
+        if self._smoke[0] and not self._smoke_done \
+                and str(sender.Source).startswith(self._smoke[0]):
+            self._smoke_done = True
+            self._smoke_check_wv = sender
+            t = WF.Timer()
+            t.Interval = 1500
+            t.Tick += self._on_smoke_check
+            t.Start()
+            self._smoke_timer = t
+
+    def _page_of(self, wv):
+        for page in self.tabs.TabPages:
+            for ctrl in page.Controls:
+                if ctrl is wv:
+                    return page
+        return None
+
+    @staticmethod
+    def _doc_title(wv):
+        try:
+            return str(wv.DocumentTitle or "")
+        except Exception:
+            return ""
+
+    # ------------------------------------------------------------ навигация
+
+    def _on_back(self, *a):
+        wv = self._active_webview()
+        if wv and wv.CanGoBack:
+            wv.GoBack()
+
+    def _on_fwd(self, *a):
+        wv = self._active_webview()
+        if wv and wv.CanGoForward:
+            wv.GoForward()
+
+    def _on_reload(self, *a):
+        wv = self._active_webview()
+        if wv:
+            wv.Reload()
+
+    def _on_home(self, *a):
+        wv = self._active_webview()
+        if wv:
+            wv.Source = Uri(self._settings["homepage"])
+
+    def _go(self, text):
+        wv = self._active_webview()
+        url = omnibox_mod.normalize(
+            text, settings_mod.ENGINES[self._settings["search_engine"]])
+        if wv and url:
+            wv.Source = Uri(url)
+
+    def _on_omnibox_key(self, sender, e):
+        if e.KeyCode == WF.Keys.Enter:
+            self._go(self.omnibox.Text)
+            e.Handled = True
+            e.SuppressKeyPress = True
+        elif e.KeyCode == WF.Keys.Escape:
+            wv = self._active_webview()
+            if wv:
+                self.omnibox.Text = str(wv.Source)
+                self.form.ActiveControl = wv
+
+    # ------------------------------------------------------------ закладки
+
+    def _on_star(self, *a):
+        wv = self._active_webview()
+        if not wv:
+            return
+        url = str(wv.Source)
+        if not url or url == "about:blank":
+            return
+        starred = self._bookmarks.toggle(url, self._doc_title(wv) or url)
+        self._bookmarks.save(paths.data_dir())
+        self.btn_star.Text = "★" if starred else "☆"
+        self._rebuild_bookmarks_bar()
+
+    def _rebuild_bookmarks_bar(self):
+        self.bm_bar.Controls.Clear()
+        x = 6
+        if len(self._bookmarks) == 0:
+            hint = WF.Label()
+            hint.Text = "Закладок нет: Ctrl+D добавит текущую страницу"
+            hint.SetBounds(x, 7, 440, 18)
+            hint.ForeColor = System.Drawing.Color.Gray
+            self.bm_bar.Controls.Add(hint)
+            return
+        for bm in self._bookmarks:
+            b = WF.Button()
+            b.Text = (bm.get("title") or bm.get("url"))[:28]
+            b.AutoSize = True
+            b.SetBounds(x, 2, b.PreferredSize.Width + 14, 26)
+            b.FlatStyle = WF.FlatStyle.Flat
+            b.FlatAppearance.BorderSize = 0
+            url = bm.get("url")
+            b.Click += lambda *a, u=url: self._go(u)
+            self.bm_bar.Controls.Add(b)
+            x += b.Width + 2
+
+    # ------------------------------------------------------------ клавиатура
+
+    def _on_key(self, sender, e):
+        k, ctrl, alt = e.KeyCode, e.Control, e.Alt
+        if ctrl and k == WF.Keys.T:
+            self.add_tab()
+            e.Handled = True
+        elif ctrl and k == WF.Keys.W:
+            page = self.tabs.SelectedTab
+            if page is not None:
+                self._close_tab(page)
+            e.Handled = True
+        elif ctrl and k == WF.Keys.L:
+            self.omnibox.Focus()
+            self.omnibox.SelectAll()
+            e.Handled = True
+        elif ctrl and k == WF.Keys.D:
+            self._on_star()
+            e.Handled = True
+        elif ctrl and k == WF.Keys.Tab:
+            n = self.tabs.TabPages.Count
+            if n:
+                self.tabs.SelectedIndex = (self.tabs.SelectedIndex + 1) % n
+            e.Handled = True
+        elif ctrl and k in (WF.Keys.Oemplus, WF.Keys.Add):
+            self._zoom(self._active_webview(), ZOOM_STEP)
+            e.Handled = True
+        elif ctrl and k in (WF.Keys.OemMinus, WF.Keys.Subtract):
+            self._zoom(self._active_webview(), -ZOOM_STEP)
+            e.Handled = True
+        elif ctrl and k == WF.Keys.D0:
+            wv = self._active_webview()
+            if wv:
+                wv.ZoomFactor = 1.0
+            e.Handled = True
+        elif alt and k == WF.Keys.Left:
+            self._on_back()
+            e.Handled = True
+        elif alt and k == WF.Keys.Right:
+            self._on_fwd()
+            e.Handled = True
+        elif k == WF.Keys.F5:
+            self._on_reload()
+            e.Handled = True
+        elif k == WF.Keys.Escape:
+            wv = self._active_webview()
+            if wv:
+                try:
+                    wv.Stop()
+                except Exception:
+                    pass
+
+    def _zoom(self, wv, delta):
+        if not wv:
+            return
+        try:
+            z = max(ZOOM_MIN, min(ZOOM_MAX, float(wv.ZoomFactor) + delta))
+            wv.ZoomFactor = z
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ синк хрома
+
+    def _sync_chrome(self):
+        if self.form is None or self.tabs is None:
+            return
+        wv = self._active_webview()
+        if wv is None:
+            return
+        try:
+            self.btn_back.Enabled = bool(wv.CanGoBack)
+            self.btn_fwd.Enabled = bool(wv.CanGoForward)
+            self.btn_star.Text = "★" if self._bookmarks.has(str(wv.Source)) else "☆"
+            if self.form.ActiveControl is not self.omnibox:
+                self.omnibox.Text = str(wv.Source)
+            title = self._doc_title(wv)
+            self.form.Text = f"{title or 'Загрузка…'} — LRed Browser"
+            page = self.tabs.SelectedTab
+            if page is not None and title:
+                page.Text = title
+        except Exception:
+            pass    # до инициализации ядра часть свойств недоступна — ок
+
+    # ------------------------------------------------------------ выход
+
+    def _on_form_closed(self, *a):
+        try:
+            tabs = []
+            for page in self.tabs.TabPages:
+                for ctrl in page.Controls:
+                    if isinstance(ctrl, WebView2):
+                        tabs.append({"url": str(ctrl.Source), "title": ""})
+            session_mod.Session().save(paths.data_dir(), tabs,
+                                       self.tabs.SelectedIndex)
+            self._history.save(paths.data_dir())
+        except Exception as e:
+            print(f"[exit] сессия не сохранена: {e}", file=sys.stderr)
+
+    # ------------------------------------------------------------ smoke (CI)
+
+    def _on_smoke_check(self, *a):
+        try:
+            self._smoke_timer.Stop()
+            self._watchdog.Stop()
+        except Exception:
+            pass
+        title = self._doc_title(self._smoke_check_wv)
+        if self._smoke[1] in title:
+            print(f"SMOKE OK: заголовок = {title!r}")
+            self._exit_code = 0
+        else:
+            print(f"SMOKE FAIL: заголовок {title!r} не содержит "
+                  f"{self._smoke[1]!r}", file=sys.stderr)
+            self._exit_code = 1
+        self.form.Close()
+
+    def _on_smoke_timeout(self, *a):
+        if not self._smoke_done:
+            print("SMOKE FAIL: таймаут 60с", file=sys.stderr)
+            self._exit_code = 2
+            self.form.Close()
+        try:
+            self._watchdog.Stop()
+        except Exception:
+            pass

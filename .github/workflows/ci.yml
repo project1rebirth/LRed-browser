@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    name: Ядро (юнит-тесты)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Юнит-тесты ядра (настройки/закладки/история/сессия/омнибокс)
+        run: python scripts/test_core.py
+
+  gtk:
+    name: Linux — WebKit2GTK smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Зависимости (WebKit2GTK + PyGObject + Xvfb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gir1.2-webkit2-4.1 python3-gi python3-gi-cairo xvfb
+      - name: Smoke — HTML + CSS + JS через системный WebKit
+        run: >
+          xvfb-run -a --server-args="-screen 0 1280x900x24"
+          python3 main.py --smoke tests/smoke.html LRedSmoke:5
+          --screenshot /tmp/lred-linux.png
+      - name: Скриншот как артефакт
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-linux
+          path: /tmp/lred-linux.png
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows — WebView2 smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pythonnet (.NET Framework в образе, WebView2 runtime предустановлен)
+        run: pip install pythonnet
+      - name: Smoke — HTML + CSS + JS через системный WebView2
+        run: python main.py --smoke tests/smoke.html LRedSmoke:5
+        env:
+          PYTHONIOENCODING: utf-8

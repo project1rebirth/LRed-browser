@@ -1,0 +1,603 @@
+# -*- coding: utf-8 -*-
+"""LRed Browser — оболочка Linux: GTK3 + WebKit2GTK.
+
+Почему системный движок, а не вшитый:
+  WebKit2GTK ставится и ОБНОВЛЯЕТСЯ вместе с ОС — JS-движок всегда свежий,
+  сайты не ломаются от устаревшего рантайма между релизами браузера.
+  Хост при этом тонкий: никакого вшитого Chromium, память экономится.
+
+Возможности v1: вкладки (создание/закрытие/перетаскивание, Ctrl+T/W/Tab),
+омнибокс (URL/поиск, прогресс загрузки в поле, Ctrl+L), назад/вперёд/
+обновить/домой (Alt+←/→, F5, Esc), закладки (Ctrl+D — звезда, панель с
+правым кликом), локальная история с лимитом, восстановление сессии,
+загрузки в ~/Downloads, зум (Ctrl+±/0, Ctrl+колесо), статус-бар со
+ссылкой под курсором.
+
+Режим --smoke (CI): загрузить URL, дождаться окончания, сверить заголовок
+с маркером, выйти 0/1; таймаут 30с → 2. Одной командой проверяются и GTK,
+и WebKit, и JavaScript.
+"""
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Pango", "1.0")
+try:
+    gi.require_version("WebKit2", "4.1")      # soup3 — современный Debian/Ubuntu
+except ValueError:
+    gi.require_version("WebKit2", "4.0")      # старые дистрибутивы
+
+from gi.repository import Gdk, GLib, Gtk, Pango, WebKit2  # noqa: E402
+
+from . import bookmarks as bookmarks_mod          # noqa: E402
+from . import history as history_mod              # noqa: E402
+from . import omnibox as omnibox_mod              # noqa: E402
+from . import paths                                # noqa: E402
+from . import session as session_mod               # noqa: E402
+from . import settings as settings_mod             # noqa: E402
+
+ZOOM_STEP = 0.1
+ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
+
+
+class LinuxBrowser:
+    """Окно браузера: тулбар + панель закладок + Notebook вкладок + статус."""
+
+    def __init__(self, urls=None, smoke=None, screenshot=None):
+        self.settings = settings_mod.load(paths.data_dir())
+        self.bookmarks = bookmarks_mod.Bookmarks.load(paths.data_dir())
+        self.history = history_mod.History.load(paths.data_dir(),
+                                                self.settings["history_limit"])
+        self.smoke_url, self.smoke_marker = smoke or (None, None)
+        self.screenshot_path = screenshot
+        self._omnibox_focused = False
+
+        self.win = Gtk.Window(title="LRed Browser")
+        self.win.set_default_size(1150, 760)
+        self.win.connect("delete-event", self._on_delete)
+        self.win.connect("destroy", Gtk.main_quit)
+        self.win.connect("key-press-event", self._on_key)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # --- тулбар ---
+        bar = Gtk.Box(spacing=3)
+        bar.set_border_width(3)
+        self.btn_back = self._btn("←", "Назад (Alt+←)", self._on_back)
+        self.btn_fwd = self._btn("→", "Вперёд (Alt+→)", self._on_fwd)
+        self.btn_reload = self._btn("⟳", "Обновить (F5)", self._on_reload)
+        self.btn_home = self._btn("⌂", "Домашняя страница", self._on_home)
+        self.btn_star = self._btn("☆", "Закладка (Ctrl+D)", self._on_star)
+        btn_tab = self._btn("+", "Новая вкладка (Ctrl+T)", lambda *a: self.add_tab())
+        self.omnibox = Gtk.Entry()
+        self.omnibox.set_placeholder_text("Адрес или поиск…")
+        self.omnibox.set_hexpand(True)
+        self.omnibox.connect("activate", self._on_omnibox_activate)
+        self.omnibox.connect("focus-in-event", self._on_omnibox_focus_in)
+        self.omnibox.connect("focus-out-event", self._on_omnibox_focus_out)
+        self.omnibox.connect("key-press-event", self._on_omnibox_key)
+        for w in (self.btn_back, self.btn_fwd, self.btn_reload, self.btn_home,
+                  self.omnibox, self.btn_star, btn_tab):
+            bar.pack_start(w, False, False, 0)
+        vbox.pack_start(bar, False, False, 0)
+
+        # --- панель закладок ---
+        self.bm_bar = Gtk.Box(spacing=2)
+        self.bm_bar.set_border_width(2)
+        vbox.pack_start(self.bm_bar, False, False, 0)
+        self._rebuild_bookmarks_bar()
+
+        # --- вкладки ---
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.notebook.connect("switch-page", self._on_switch_page)
+        self.notebook.connect("button-press-event", self._on_notebook_button)
+        vbox.pack_start(self.notebook, True, True, 0)
+
+        # --- статус-бар ---
+        status = Gtk.Box(spacing=8)
+        status.set_border_width(1)
+        self.st_link = Gtk.Label(label="")
+        self.st_link.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self.st_link.set_halign(Gtk.Align.START)
+        self.st_link.set_xalign(0.0)
+        self.st_link.set_hexpand(True)
+        self.st_dl = Gtk.Label(label="")
+        self.st_dl.set_halign(Gtk.Align.END)
+        status.pack_start(self.st_link, True, True, 0)
+        status.pack_start(self.st_dl, False, False, 0)
+        vbox.pack_start(status, False, False, 0)
+
+        self.win.add(vbox)
+
+        # загрузки: системный WebContext
+        try:
+            WebKit2.WebContext.get_default().connect("download-started",
+                                                     self._on_download_started)
+        except Exception as e:
+            print(f"[downloads] недоступно: {e}", file=sys.stderr)
+
+        # --- начальные вкладки ---
+        if self.smoke_url:
+            # smoke-режим (CI): одна вкладка с тестовым URL, без сети
+            self.add_tab(self.smoke_url)
+            GLib.timeout_add_seconds(30, self._smoke_fail, "таймаут 30с")
+        elif urls:                               # явные адреса из командной строки
+            for u in urls:
+                self.add_tab(u)
+        elif self.settings["session_restore"]:
+            sess = session_mod.Session.load(paths.data_dir())
+            if not sess.empty:
+                for t in sess.tabs:
+                    self.add_tab(t.get("url"))
+                self.notebook.set_current_page(min(sess.active,
+                                                   self.notebook.get_n_pages() - 1))
+                opened = True
+        if not opened and not self.smoke_url:
+            self.add_tab(self.settings["homepage"])
+
+    # ------------------------------------------------------------ UI-хелперы
+
+    @staticmethod
+    def _btn(label, tooltip, cb):
+        b = Gtk.Button(label=label)
+        b.set_tooltip_text(tooltip)
+        b.set_relief(Gtk.ReliefStyle.NONE)
+        b.connect("clicked", cb)
+        return b
+
+    # ------------------------------------------------------------ вкладки
+
+    def add_tab(self, url=None, webview=None, focus=True):
+        """Новая вкладка: WebKit2.WebView + корешок с крестиком."""
+        wv = webview or self._make_webview()
+        self._wire(wv)
+        if url:
+            wv.load_uri(url)
+        self.notebook.append_page(wv, self._tab_label("Новая вкладка", wv))
+        self.notebook.set_tab_reorderable(wv, True)
+        if focus:
+            self.notebook.set_current_page(self.notebook.page_num(wv))
+        self._sync_chrome()
+        return wv
+
+    def _tab_label(self, title, wv):
+        """Корешок вкладки: заголовок (с многоточием) + крестик закрытия."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        lbl = Gtk.Label(label=title)
+        lbl.set_max_width_chars(18)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        btn = Gtk.Button(label="×")
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_tooltip_text("Закрыть вкладку (Ctrl+W)")
+        btn.connect("clicked", self._on_tab_close, wv)
+        box.pack_start(lbl, False, False, 0)
+        box.pack_start(btn, False, False, 0)
+        box.show_all()
+        return box
+
+    def _tab_title_label(self, wv):
+        """Gtk.Label заголовка вкладки (первый потомок корешка)."""
+        try:
+            box = self.notebook.get_tab_label(wv)
+            if box:
+                for ch in box.get_children():
+                    if isinstance(ch, Gtk.Label):
+                        return ch
+        except Exception:
+            pass
+        return None
+
+    def _make_webview(self):
+        wv = WebKit2.WebView()
+        try:
+            st = wv.get_settings()
+            st.set_enable_developer_extras(False)
+        except Exception:
+            pass
+        wv.show()
+        return wv
+
+    def _wire(self, wv):
+        """Все сигналы WebKit — единый метод (прямо на созданный view,
+        включая возвращённый из 'create')."""
+        wv.connect("notify::title", self._on_title, wv)
+        wv.connect("notify::uri", self._on_uri, wv)
+        wv.connect("notify::is-loading", self._on_loading, wv)
+        wv.connect("load-changed", self._on_load_changed, wv)
+        wv.connect("create", self._on_create, wv)
+        wv.connect("mouse-target-changed", self._on_mouse_target, wv)
+        wv.connect("close", self._on_webview_close, wv)
+        wv.connect("scroll-event", self._on_scroll, wv)
+        wv.connect("notify::progress", self._on_progress, wv)
+
+    # ------------------------------------------------------------ сигналы WebKit
+
+    def _on_title(self, _wv, _pspec, wv):
+        title = wv.get_title() or "Новая вкладка"
+        lbl = self._tab_title_label(wv)
+        if lbl:
+            lbl.set_text(title)
+        if self._active_webview() is wv:
+            self.win.set_title(f"{title} — LRed Browser")
+        self._sync_chrome()
+
+    def _on_uri(self, _wv, _pspec, wv):
+        if self._active_webview() is wv and not self._omnibox_focused:
+            self.omnibox.set_text(wv.get_uri() or "")
+
+    def _on_loading(self, _wv, _pspec, wv):
+        if self._active_webview() is wv:
+            loading = wv.get_is_loading()
+            self.btn_reload.set_label("✕" if loading else "⟳")
+            self.btn_reload.set_tooltip_text("Остановить (Esc)" if loading
+                                             else "Обновить (F5)")
+
+    def _on_load_changed(self, _wv, event, wv):
+        if event == WebKit2.LoadEvent.COMMITTED:
+            self.history.add(wv.get_uri() or "", wv.get_title() or "")
+        elif event == WebKit2.LoadEvent.FINISHED:
+            if self._active_webview() is wv:
+                self.omnibox.set_progress_fraction(0.0)
+            if self.smoke_url and (wv.get_uri() or "").startswith(self.smoke_url):
+                GLib.idle_add(self._smoke_check, wv)
+
+    def _on_create(self, _wv, src):
+        """window.open / средний клик по ссылке → новая вкладка. WebKit сам
+        грузит целевой URL в возвращённый view (после about:blank)."""
+        try:
+            new = WebKit2.WebView.new_with_related_view(src)
+        except Exception:
+            new = WebKit2.WebView()
+        try:
+            st = new.get_settings()
+            st.set_enable_developer_extras(False)
+        except Exception:
+            pass
+        new.show()
+        self.add_tab(webview=new, focus=True)
+        return new
+
+    def _on_webview_close(self, wv):
+        """Страница вызвала window.close() — закрываем вкладку."""
+        self._close_tab(wv)
+        return False
+
+    def _on_mouse_target(self, _wv, hit, _mods):
+        try:
+            self.st_link.set_text(hit.get_link_uri() or "")
+        except Exception:
+            pass
+
+    def _on_progress(self, _wv, _pspec, wv):
+        """Прогресс загрузки — заливка фона омнибокса (как в Chrome)."""
+        if self._active_webview() is wv:
+            try:
+                self.omnibox.set_progress_fraction(wv.get_progress())
+            except Exception:
+                pass
+
+    def _on_scroll(self, wv, event):
+        """Ctrl+колесо = зум страницы (как в больших браузерах)."""
+        if event.state & Gdk.ModifierType.CONTROL_MASK:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if ok and dy:
+                self._zoom(wv, ZOOM_STEP if dy < 0 else -ZOOM_STEP)
+            return True
+        return False
+
+    # ------------------------------------------------------------ вкладки: действия
+
+    def _active_webview(self):
+        return self.notebook.get_nth_page(self.notebook.get_current_page())
+
+    def _on_tab_close(self, _btn, wv):
+        self._close_tab(wv)
+
+    def _close_tab(self, wv):
+        idx = self.notebook.page_num(wv)
+        if idx < 0:
+            return
+        self.notebook.remove_page(idx)
+        if self.notebook.get_n_pages() == 0:
+            self.add_tab(self.settings["homepage"])   # браузер без вкладок не живёт
+        self._sync_chrome()
+
+    def _on_notebook_button(self, _nb, event):
+        """Средний клик по корешку = закрыть вкладку."""
+        if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 2:
+            x = int(event.x)
+            for i in range(self.notebook.get_n_pages()):
+                tab = self.notebook.get_tab_label(self.notebook.get_nth_page(i))
+                if tab:
+                    alloc = tab.get_allocation()
+                    if alloc.x <= x <= alloc.x + alloc.width:
+                        self._close_tab(self.notebook.get_nth_page(i))
+                        return True
+        return False
+
+    def _on_switch_page(self, _nb, _page, _page_num):
+        # сигнал приходит ДО переключения — хром обновим в следующем цикле
+        GLib.idle_add(self._sync_chrome)
+
+    # ------------------------------------------------------------ навигация
+
+    def _on_back(self, *_):
+        wv = self._active_webview()
+        if wv and wv.can_go_back():
+            wv.go_back()
+
+    def _on_fwd(self, *_):
+        wv = self._active_webview()
+        if wv and wv.can_go_forward():
+            wv.go_forward()
+
+    def _on_reload(self, *_):
+        wv = self._active_webview()
+        if not wv:
+            return
+        if wv.get_is_loading():
+            wv.stop_loading()
+        else:
+            wv.reload()
+
+    def _on_home(self, *_):
+        wv = self._active_webview()
+        if wv:
+            wv.load_uri(self.settings["homepage"])
+
+    def _on_omnibox_activate(self, _entry):
+        wv = self._active_webview()
+        url = omnibox_mod.normalize(self.omnibox.get_text(),
+                                    settings_mod.ENGINES[self.settings["search_engine"]])
+        if wv and url:
+            wv.load_uri(url)
+            self.win.set_focus(wv)
+
+    def _on_omnibox_focus_in(self, *_):
+        self._omnibox_focused = True
+        self.omnibox.select_region(0, -1)
+        return False
+
+    def _on_omnibox_focus_out(self, *_):
+        self._omnibox_focused = False
+        return False
+
+    def _on_omnibox_key(self, _entry, event):
+        if event.keyval == Gdk.KEY_Escape:
+            wv = self._active_webview()
+            self.omnibox.set_text((wv.get_uri() or "") if wv else "")
+            if wv:
+                self.win.set_focus(wv)
+            return True
+        return False
+
+    def _zoom(self, wv, delta):
+        if not wv:
+            return
+        z = max(ZOOM_MIN, min(ZOOM_MAX, wv.get_zoom_level() + delta))
+        wv.set_zoom_level(z)
+
+    # ------------------------------------------------------------ закладки
+
+    def _on_star(self, *_):
+        wv = self._active_webview()
+        if not wv:
+            return
+        url = wv.get_uri()
+        if not url or url == "about:blank":
+            return
+        now_starred = self.bookmarks.toggle(url, wv.get_title() or url)
+        self.bookmarks.save(paths.data_dir())
+        self.btn_star.set_label("★" if now_starred else "☆")
+        self._rebuild_bookmarks_bar()
+
+    def _rebuild_bookmarks_bar(self):
+        for child in self.bm_bar.get_children():
+            self.bm_bar.remove(child)
+        for bm in self.bookmarks:
+            b = Gtk.Button(label=bm.get("title") or bm.get("url"))
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_tooltip_text(bm.get("url"))
+            b.set_border_width(1)
+            b.connect("clicked", self._on_bookmark_click, bm.get("url"))
+            b.connect("button-press-event", self._on_bookmark_rmb, bm.get("url"))
+            self.bm_bar.pack_start(b, False, False, 0)
+        if not self.bookmarks:
+            hint = Gtk.Label(label="Закладок нет: Ctrl+D добавит текущую страницу")
+            hint.set_xalign(0.0)
+            hint.get_style_context().add_class("dim-label")
+            self.bm_bar.pack_start(hint, False, False, 2)
+        self.bm_bar.show_all()
+
+    def _on_bookmark_click(self, _btn, url):
+        wv = self._active_webview()
+        if wv and url:
+            wv.load_uri(url)
+
+    def _on_bookmark_rmb(self, _btn, event, url):
+        if event.button != 3:
+            return False
+        menu = Gtk.Menu()
+        item_new = Gtk.MenuItem(label="Открыть в новой вкладке")
+        item_new.connect("activate", lambda *_: self.add_tab(url))
+        item_del = Gtk.MenuItem(label="Удалить закладку")
+        item_del.connect("activate", self._on_bookmark_delete, url)
+        menu.append(item_new)
+        menu.append(item_del)
+        menu.show_all()
+        menu.popup_at_pointer(None)
+        return True
+
+    def _on_bookmark_delete(self, _item, url):
+        self.bookmarks.remove(url)
+        self.bookmarks.save(paths.data_dir())
+        self._rebuild_bookmarks_bar()
+        self._sync_chrome()
+
+    # ------------------------------------------------------------ загрузки
+
+    def _on_download_started(self, _ctx, download):
+        download.connect("decide-destination", self._on_dl_decide)
+        download.connect("notify::estimated-progress", self._on_dl_progress)
+        download.connect("finished", self._on_dl_finished)
+        download.connect("failed", self._on_dl_failed)
+
+    @staticmethod
+    def _unique_path(directory, name):
+        import time as _t
+        from pathlib import Path
+        base = Path(directory) / (name or "download")
+        if not base.exists():
+            return base
+        stem, suf = base.stem, base.suffix
+        for i in range(1, 1000):
+            cand = base.with_name(f"{stem} ({i}){suf}")
+            if not cand.exists():
+                return cand
+        return base.with_name(f"{stem} ({int(_t.time())}){suf}")
+
+    def _on_dl_decide(self, download, suggested):
+        try:
+            dest = self._unique_path(paths.download_dir(), suggested or "download")
+            download.set_destination(dest.resolve().as_uri())
+            self.st_dl.set_text(f"Скачивание: {dest.name}")
+            return True
+        except Exception as e:
+            print(f"[downloads] не начато: {e}", file=sys.stderr)
+            return False
+
+    def _on_dl_progress(self, download, _pspec):
+        try:
+            p = download.get_estimated_progress()
+            self.st_dl.set_text(f"Скачивание: {int(p * 100)}%")
+        except Exception:
+            pass
+
+    def _on_dl_finished(self, _download):
+        self.st_dl.set_text("Загрузка завершена")
+
+    def _on_dl_failed(self, _download, error):
+        try:
+            self.st_dl.set_text(f"Загрузка не удалась: {error.message}")
+        except Exception:
+            self.st_dl.set_text("Загрузка не удалась")
+
+    # ------------------------------------------------------------ клавиатура
+
+    def _on_key(self, _win, event):
+        state = event.state
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+        alt = state & Gdk.ModifierType.MOD1_MASK
+        key = event.keyval
+        if ctrl and key in (Gdk.KEY_T, Gdk.KEY_t):
+            self.add_tab()
+            return True
+        if ctrl and key in (Gdk.KEY_W, Gdk.KEY_w):
+            wv = self._active_webview()
+            if wv:
+                self._close_tab(wv)
+            return True
+        if ctrl and key in (Gdk.KEY_L, Gdk.KEY_l):
+            self.omnibox.grab_focus()
+            return True
+        if ctrl and key in (Gdk.KEY_D, Gdk.KEY_d):
+            self._on_star()
+            return True
+        if ctrl and key == Gdk.KEY_Tab:
+            n = self.notebook.get_n_pages()
+            if n:
+                self.notebook.set_current_page(
+                    (self.notebook.get_current_page() + 1) % n)
+            return True
+        if ctrl and key in (Gdk.KEY_equal, Gdk.KEY_plus, Gdk.KEY_KP_Add):
+            self._zoom(self._active_webview(), ZOOM_STEP)
+            return True
+        if ctrl and key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self._zoom(self._active_webview(), -ZOOM_STEP)
+            return True
+        if ctrl and key in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            wv = self._active_webview()
+            if wv:
+                wv.set_zoom_level(1.0)
+            return True
+        if alt and key == Gdk.KEY_Left:
+            self._on_back()
+            return True
+        if alt and key == Gdk.KEY_Right:
+            self._on_fwd()
+            return True
+        if key == Gdk.KEY_F5:
+            self._on_reload()
+            return True
+        if key == Gdk.KEY_Escape:
+            wv = self._active_webview()
+            if wv and wv.get_is_loading():
+                wv.stop_loading()
+        return False
+
+    # ------------------------------------------------------------ синк хрома
+
+    def _sync_chrome(self):
+        wv = self._active_webview()
+        if not wv:
+            return False
+        self.btn_back.set_sensitive(wv.can_go_back())
+        self.btn_fwd.set_sensitive(wv.can_go_forward())
+        self.btn_star.set_label("★" if self.bookmarks.has(wv.get_uri() or "") else "☆")
+        if not self._omnibox_focused:
+            self.omnibox.set_text(wv.get_uri() or "")
+        title = wv.get_title()
+        self.win.set_title(f"{title or 'Загрузка…'} — LRed Browser")
+        return False
+
+    # ------------------------------------------------------------ выход
+
+    def _on_delete(self, *_):
+        tabs = []
+        for i in range(self.notebook.get_n_pages()):
+            wv = self.notebook.get_nth_page(i)
+            tabs.append({"url": wv.get_uri() or "", "title": wv.get_title() or ""})
+        session_mod.Session().save(paths.data_dir(), tabs,
+                                   self.notebook.get_current_page())
+        self.history.save(paths.data_dir())
+        Gtk.main_quit()
+        return False
+
+    # ------------------------------------------------------------ smoke (CI)
+
+    def _smoke_check(self, wv):
+        title = wv.get_title() or ""
+        if self.smoke_marker in title:
+            print(f"SMOKE OK: заголовок = {title!r}")
+            if self.screenshot_path:
+                GLib.timeout_add(400, self._smoke_screenshot)
+                return False
+            sys.exit(0)
+        self._smoke_fail(f"заголовок {title!r} не содержит {self.smoke_marker!r}")
+        return False
+
+    def _smoke_screenshot(self):
+        try:
+            self.win.present()
+            win = self.win.get_window()
+            w, h = win.get_width(), win.get_height()
+            pb = Gdk.pixbuf_get_from_window(win, 0, 0, w, h)
+            pb.savev(self.screenshot_path, "png", [], [])
+            print(f"SCREENSHOT OK: {self.screenshot_path}")
+        except Exception as e:
+            print(f"SCREENSHOT FAIL: {e}", file=sys.stderr)
+        sys.exit(0)
+
+    @staticmethod
+    def _smoke_fail(why):
+        print(f"SMOKE FAIL: {why}", file=sys.stderr)
+        sys.exit(2)
+
+    # ------------------------------------------------------------ цикл
+
+    def run(self):
+        self.win.show_all()
+        self._sync_chrome()
+        Gtk.main()
+        return 0
