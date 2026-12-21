@@ -7,6 +7,8 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Version](https://img.shields.io/badge/version-1.0.0-blue)
 
+![LRed Browser on Linux (WebKit2GTK, CI screenshot)](docs/screenshot.png)
+
 [По-русски](README.ru.md)
 
 ## Why another browser?
@@ -98,6 +100,9 @@ HTML + CSS + JS engine in one command on both platforms.
 | JS engine freshness | OS-updated | pinned at build | pinned at build |
 | Bundled engine size | none | ~150–200 MB | ~100+ MB |
 | RAM baseline | host + system engine | + bundled Chromium | + bundled Chromium |
+
+> Screenshot above is taken by CI itself (Xvfb, Linux job) — every green
+> run proves the engine renders HTML+CSS+JS on that commit.
 
 ## Roadmap
 
