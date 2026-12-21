@@ -13,6 +13,11 @@
   <script>
     // Заголовок меняет JS: если движок жив, get_title() увидит LRedSmoke:5
     document.title = "LRedSmoke:" + (2 + 3);
+    // Прямой сигнал для WebView2 (CI): JS-движок жив, если дошло сообщение.
+    // На WebKit/GTK window.chrome нет — guard пропускает молча.
+    if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+      try { window.chrome.webview.postMessage("LRedSmoke:5"); } catch (e) {}
+    }
   </script>
 </body>
 </html>

@@ -273,12 +273,36 @@ class WindowsBrowser:
     # ------------------------------------------------------------ события WebView2
 
     def _on_core_ready(self, sender, e):
-        """Ядро готово: window.open → новая вкладка вместо отдельного окна."""
+        """Ядро готово: window.open → новая вкладка; WebMessage → smoke-вердикт."""
         try:
             if e.IsSuccess and sender.CoreWebView2 is not None:
-                sender.CoreWebView2.NewWindowRequested += self._on_new_window
+                core = sender.CoreWebView2
+                core.NewWindowRequested += self._on_new_window
+                core.WebMessageReceived += self._on_web_message
         except Exception as ex:
             print(f"[core] init: {ex}", file=sys.stderr)
+
+    def _on_web_message(self, sender, args):
+        """JS сам сообщил (window.chrome.webview.postMessage) — прямой
+        признак живого JS-движка; для smoke это авторитетнее заголовка."""
+        try:
+            try:
+                msg = str(args.TryGetWebMessageAsString())
+            except Exception:
+                msg = str(args.WebMessageAsJson)
+            print(f"[smoke] webmessage: {msg!r}", file=sys.stderr)
+            if self._smoke[0] and self._smoke[1] in msg:
+                self._smoke_done = True
+                try:
+                    self._smoke_timer.Stop()
+                    self._watchdog.Stop()
+                except Exception:
+                    pass
+                print(f"SMOKE OK: JS-сообщение = {msg!r}")
+                self._exit_code = 0
+                self.form.Close()
+        except Exception as ex:
+            print(f"[webmessage] {ex}", file=sys.stderr)
 
     def _on_new_window(self, sender, args):
         try:
