@@ -105,11 +105,11 @@ def collect(name: str, extra_files: dict, with_libs: bool = True) -> Path:
 
 
 def main() -> int:
-    win = collect(f"LRedBrowser_{VERSION}_windows.zip", {
+    win = collect(f"LRedBrowser_{VERSION}_windows_source.zip", {
         "run_lred.bat": BAT,
         "INSTALL.txt": INSTALL,
     })
-    lnux = collect(f"LRedBrowser_{VERSION}_linux.zip", {
+    lnux = collect(f"LRedBrowser_{VERSION}_linux_source.zip", {
         "run_lred.sh": SH,
         "INSTALL.txt": INSTALL,
     }, with_libs=False)
