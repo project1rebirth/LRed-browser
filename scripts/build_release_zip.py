@@ -23,6 +23,12 @@ OUT.mkdir(exist_ok=True)
 COMMON = ["main.py", "VERSION", "README.md", "README.ru.md",
           "LICENSE", "CHANGELOG.md",
           "assets/icon.ico", "assets/icon.png"]
+# база блокировщика: вшивается в исходниковые zip тоже —
+# запуск из исходников работает с блокировщиком без сети
+_filters_dir = REPO / "assets" / "filters"
+if _filters_dir.is_dir():
+    COMMON += [str(p.relative_to(REPO))
+               for p in sorted(_filters_dir.glob("*.txt"))]
 PKG = "lred_browser"
 
 BAT = """@echo off

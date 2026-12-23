@@ -24,8 +24,10 @@ Ctrl+±/0 зум (Ctrl+колесо обрабатывает сам WebView2), �
 
 --smoke для CI: грузим URL, сверяем заголовок с маркером, exit 0/1/2.
 """
+import json
 import os
 import sys
+import threading
 from datetime import datetime
 
 # --- .NET: DLL из libs/ (SDK WebView2 + нативный загрузчик) ---
@@ -72,9 +74,12 @@ import System.Threading                                 # noqa: E402
 import System.Windows.Forms as WF                       # noqa: E402
 from System import Uri                                  # noqa: E402
 from System.Drawing import Icon, Point, Size            # noqa: E402
+from System.IO import MemoryStream                       # noqa: E402
 from Microsoft.Web.WebView2.WinForms import WebView2    # noqa: E402
-from Microsoft.Web.WebView2.Core import CoreWebView2Environment  # noqa: E402
+from Microsoft.Web.WebView2.Core import (                # noqa: E402
+    CoreWebView2Environment, CoreWebView2WebResourceContext)
 
+from . import adblock as adblock_mod                    # noqa: E402
 from . import bookmarks as bookmarks_mod                # noqa: E402
 from . import history as history_mod                    # noqa: E402
 from . import omnibox as omnibox_mod                    # noqa: E402
@@ -84,6 +89,32 @@ from . import settings as settings_mod                  # noqa: E402
 
 ZOOM_STEP = 0.1
 ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
+
+# Per-Monitor DPI: без этого на масштабах 125–200% exe выглядит мыльным,
+# а клиенты-координаты не совпадают с физическими пикселями. Вызов ДО
+# создания любых окон/контролов.
+if sys.platform == "win32":
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+# тип ресурса CoreWebView2 -> имя движка блокировщика (безопасно: сбор
+# getattr-ом не падает на отсутствии члена в старых SDK)
+_RTYPE = {}
+for _k, _v in (("Script", "script"), ("StyleSheet", "stylesheet"),
+               ("Image", "image"), ("Media", "media"), ("Font", "font"),
+               ("Xhr", "xmlhttprequest"), ("Fetch", "xmlhttprequest"),
+               ("Other", "other"), ("WebResource", "other"),
+               ("Document", "document")):
+    try:
+        _RTYPE[getattr(CoreWebView2WebResourceContext, _k)] = _v
+    except AttributeError:
+        pass
 
 # Ctrl+1..9 → вкладка по номеру (9 — последняя, как в больших браузерах)
 _DIGITS = {getattr(WF.Keys, f"D{i}"): i for i in range(1, 10)}
@@ -123,9 +154,13 @@ class WindowsBrowser:
         self.form = None
         self.tabs = None
         self.omnibox = None
-        self.bm_bar = None
+        self.bm_bar = self.bm_flow = None
+        self.lbl_ab = None
         self.btn_back = self.btn_fwd = self.btn_reload = None
-        self.btn_home = self.btn_star = None
+        self.btn_home = self.btn_star = self.btn_tab = self.btn_ab = None
+        self._ab_menu = None
+        self._adblock = None
+        self._ab_blocked = 0
         self._chrome_sig = None        # кеш для early-out в _sync_chrome
         self._moving = False           # идёт перетаскивание/ресайз окна
         self._runtime_logged = False
@@ -181,6 +216,7 @@ class WindowsBrowser:
             self.form.Icon = _ico
         self.form.Size = Size(1180, 800)
         self.form.StartPosition = WF.FormStartPosition.CenterScreen
+        self.form.AutoScaleMode = WF.AutoScaleMode.Font
         self.form.KeyPreview = True
         self.form.KeyDown += self._on_key
         # модальный цикл перетаскивания продолжает качать WM_TIMER — на
@@ -189,23 +225,43 @@ class WindowsBrowser:
         self.form.ResizeEnd += lambda *a: self._set_moving(False)
         self.form.FormClosed += self._on_form_closed
 
-        # --- тулбар ---
-        bar = WF.Panel()
+        # --- тулбар: TableLayoutPanel — растягивается при максимизации/
+        # F11 (v1.1.x держал омнибокс на фиксированных 872px, и в полном
+        # экране кнопки «замерзали» посреди окна) ---
+        bar = WF.TableLayoutPanel()
         bar.Dock = WF.DockStyle.Top
-        bar.Height = 40
-        self.btn_back = self._btn(bar, "←", "Назад (Alt+←)", self._on_back, 8)
-        self.btn_fwd = self._btn(bar, "→", "Вперёд (Alt+→)", self._on_fwd, 46)
-        self.btn_reload = self._btn(bar, "⟳", "Обновить (F5)", self._on_reload, 84)
-        self.btn_home = self._btn(bar, "⌂", "Домашняя страница", self._on_home, 122)
-        self.btn_star = self._btn(bar, "☆", "Закладка (Ctrl+D)", self._on_star, 1050)
-        self.btn_tab = self._btn(bar, "+", "Новая вкладка (Ctrl+T)",
-                                 lambda *a: self.add_tab(_start_url(self._settings)), 1088)
+        bar.Height = 44
+        bar.Margin = WF.Padding(0)
+        bar.ColumnCount = 8
+        for _ in range(4):                          # ← → ⟳ ⌂
+            bar.ColumnStyles.Add(WF.ColumnStyle(WF.SizeType.Absolute, 44))
+        bar.ColumnStyles.Add(WF.ColumnStyle(WF.SizeType.Percent, 100))  # омнибокс
+        for _ in range(3):                          # блокировщик ★ +
+            bar.ColumnStyles.Add(WF.ColumnStyle(WF.SizeType.Absolute, 44))
+        bar.RowStyles.Add(WF.ColumnStyle(WF.SizeType.Percent, 100))
+        self.btn_back = self._btn(bar, "←", "Назад (Alt+←)", self._on_back)
+        self.btn_fwd = self._btn(bar, "→", "Вперёд (Alt+→)", self._on_fwd)
+        self.btn_reload = self._btn(bar, "⟳", "Обновить (F5)", self._on_reload)
+        self.btn_home = self._btn(bar, "⌂", "Домашняя страница", self._on_home)
         self.omnibox = WF.TextBox()
-        self.omnibox.SetBounds(162, 8, 872, 24)
+        self.omnibox.Dock = WF.DockStyle.Fill
+        self.omnibox.MinimumSize = Size(220, 0)
+        self.omnibox.Margin = WF.Padding(6, 9, 6, 9)
         self.omnibox.KeyDown += self._on_omnibox_key
         self.omnibox.TextChanged += self._on_omnibox_text_changed
         self.omnibox.Leave += self._on_omnibox_leave
-        bar.Controls.Add(self.omnibox)
+        bar.Controls.Add(self.omnibox, 4, 0)
+        self.btn_ab = self._btn(bar, "AB", "Блокировщик: загрузка базы…",
+                                self._toggle_adblock)
+        self._ab_menu = WF.ContextMenuStrip()
+        mi = self._ab_menu.Items.Add("Включить/Отключить блокировщик")
+        mi.Click += self._toggle_adblock
+        mi2 = self._ab_menu.Items.Add("Обновить списки фильтров")
+        mi2.Click += self._on_refresh_filters
+        self.btn_ab.MouseDown += self._on_ab_mousedown
+        self.btn_star = self._btn(bar, "☆", "Закладка (Ctrl+D)", self._on_star)
+        self.btn_tab = self._btn(bar, "+", "Новая вкладка (Ctrl+T)",
+                                 lambda *a: self.add_tab(_start_url(self._settings)))
 
         # --- подсказки омнибокса (закладки/история/поиск) ---
         # ListBox поверх контента под строкой; фокус остаётся в TextBox,
@@ -220,11 +276,33 @@ class WindowsBrowser:
         self.suggest.Click += self._on_suggest_click
         self.form.Controls.Add(self.suggest)
 
-        # --- панель закладок ---
-        self.bm_bar = WF.Panel()
+        # --- блокировщик: движок на списках uBlock Origin (в фоне) ---
+        self._adblock = adblock_mod.Adblock(paths.data_dir(),
+                                            self._settings["adblock"])
+        self._adblock.on_ready = self._on_adblock_ready
+        self._adblock.start()
+
+        # --- панель закладок + счётчик блокировщика справа ---
+        self.bm_bar = WF.TableLayoutPanel()
         self.bm_bar.Dock = WF.DockStyle.Top
         self.bm_bar.Height = 30
+        self.bm_bar.Margin = WF.Padding(0)
         self.bm_bar.BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
+        self.bm_bar.ColumnCount = 2
+        self.bm_bar.ColumnStyles.Add(WF.ColumnStyle(WF.SizeType.Percent, 100))
+        self.bm_bar.ColumnStyles.Add(WF.ColumnStyle(WF.SizeType.AutoSize))
+        self.bm_bar.RowStyles.Add(WF.ColumnStyle(WF.SizeType.Percent, 100))
+        self.bm_flow = WF.FlowLayoutPanel()
+        self.bm_flow.Dock = WF.DockStyle.Fill
+        self.bm_flow.Margin = WF.Padding(0)
+        self.bm_flow.BackColor = self.bm_bar.BackColor
+        self.bm_bar.Controls.Add(self.bm_flow, 0, 0)
+        self.lbl_ab = WF.Label()
+        self.lbl_ab.Text = ""
+        self.lbl_ab.Dock = WF.DockStyle.Fill
+        self.lbl_ab.TextAlign = System.Drawing.ContentAlignment.MiddleRight
+        self.lbl_ab.Margin = WF.Padding(0, 5, 10, 0)
+        self.bm_bar.Controls.Add(self.lbl_ab, 1, 0)
 
         # --- вкладки (Dock=Fill добавляем ПЕРВЫМ — порядок z-order) ---
         self.tabs = WF.TabControl()
@@ -281,16 +359,20 @@ class WindowsBrowser:
         self._autosave_timer.Tick += self._on_autosave
         self._autosave_timer.Start()
 
+        self._update_ab_ui()
+
     # ------------------------------------------------------------ UI-хелперы
 
-    def _btn(self, parent, text, tooltip, cb, x):
+    def _btn(self, parent, text, tooltip, cb):
         b = WF.Button()
         b.Text = text
-        b.SetBounds(x, 6, 34, 28)
+        b.Dock = WF.DockStyle.Fill
+        b.Margin = WF.Padding(2, 6, 2, 6)
         b.FlatStyle = WF.FlatStyle.Flat
         b.FlatAppearance.BorderSize = 0
         b.TabStop = False
-        b.MouseHover += lambda *a: self._tooltip(b, tooltip)
+        if tooltip:
+            b.MouseHover += lambda *a: self._tooltip(b, tooltip)
         b.Click += cb
         parent.Controls.Add(b)
         return b
@@ -396,6 +478,7 @@ class WindowsBrowser:
                 core = sender.CoreWebView2
                 core.NewWindowRequested += self._on_new_window
                 core.WebMessageReceived += self._on_web_message
+                self._wire_adblock(core)
                 if not self._runtime_logged:
                     self._runtime_logged = True
                     try:
@@ -417,8 +500,22 @@ class WindowsBrowser:
 
     def _on_web_message(self, sender, args):
         """JS сам сообщил (window.chrome.webview.postMessage) — прямой
-        признак живого JS-движка; для smoke это авторитетнее заголовка."""
+        признак живого JS-движка; для smoke это авторитетнее заголовка.
+        Скрипт блокировщика просит у хоста селекторы косметики (v1.2)."""
         try:
+            try:
+                obj = json.loads(str(args.WebMessageAsJson))
+                if isinstance(obj, dict) and obj.get("cmd") == "lred-cosmetic":
+                    css = self._adblock.css_for(
+                        str(obj.get("url") or ""),
+                        classes=obj.get("classes") or [],
+                        ids=obj.get("ids") or [],
+                    ) if self._adblock else ""
+                    sender.PostWebMessageAsJson(
+                        json.dumps({"cmd": "lred-cosmetic", "css": css}))
+                    return
+            except Exception:
+                pass
             try:
                 msg = str(args.TryGetWebMessageAsString())
             except Exception:
@@ -443,6 +540,91 @@ class WindowsBrowser:
             self.add_tab(str(args.Uri))
         except Exception as ex:
             print(f"[new-window] {ex}", file=sys.stderr)
+
+    # ------------------------------------------------------------ блокировщик
+
+    def _wire_adblock(self, core):
+        """Перехват запросов + скрипт косметики для новой вкладки.
+        Включённость проверяется в обработчике (кнопка работает без
+        пересоздания вкладок)."""
+        try:
+            core.AddWebResourceRequestedFilter(
+                "*", CoreWebView2WebResourceContext.All)
+            core.WebResourceRequested += self._on_web_resource
+            core.AddScriptToExecuteOnDocumentCreatedAsync(
+                adblock_mod.INJECTED_JS)
+        except Exception as ex:
+            self._log(f"adblock wire fail: {ex}")
+
+    def _on_web_resource(self, sender, args):
+        try:
+            ctx = _RTYPE.get(args.ResourceContext, "other")
+            if ctx == "document":
+                return                       # основную навигацию не трогаем
+            url = str(args.Request.Uri)
+            if not url.lower().startswith(("http://", "https://")):
+                return                       # file:/about:/data:/blob:/devtools
+            verdict = self._adblock.check(url, str(sender.Source or ""), ctx)
+            if verdict is not True:
+                return
+            args.Handled = True
+            try:
+                env = sender.Environment     # SDK >= 1.0.774
+                args.Response = env.CreateWebResourceResponse(
+                    MemoryStream(), 200, "OK", "")
+            except Exception:
+                pass                         # без Response запрос просто отменяется
+            self._ab_blocked += 1
+            if self.lbl_ab is not None:
+                self.lbl_ab.Text = "заблокировано: {}".format(self._ab_blocked)
+        except Exception:
+            pass
+
+    def _on_ab_mousedown(self, sender, e):
+        try:
+            if e.Button == WF.MouseButtons.Right:
+                self._ab_menu.Show(self.btn_ab, 0, self.btn_ab.Height)
+        except Exception:
+            pass
+
+    def _toggle_adblock(self, *a):
+        if not self._adblock:
+            return
+        self._adblock.enabled = not self._adblock.enabled
+        self._settings["adblock"] = self._adblock.enabled
+        settings_mod.save(self._settings, paths.data_dir())
+        self._update_ab_ui()
+
+    def _on_refresh_filters(self, *a):
+        if not self._adblock:
+            return
+        self._tooltip(self.btn_ab, "Обновление списков фильтров…")
+
+        def _do():
+            try:
+                self._adblock.refresh(force=True)
+                self._adblock.rebuild()
+            except Exception:
+                pass
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_adblock_ready(self):
+        """Колбэк из фонового потока сборки движка: UI трогаем только
+        через BeginInvoke (STA-поток WinForms)."""
+        try:
+            self.form.BeginInvoke(WF.MethodInvoker(self._update_ab_ui))
+        except Exception:
+            pass
+
+    def _update_ab_ui(self):
+        try:
+            if self._adblock:
+                self._tooltip(self.btn_ab, self._adblock.info())
+                if self.lbl_ab is not None:
+                    self.lbl_ab.Text = "заблокировано: {}".format(self._ab_blocked) \
+                        if self._adblock.enabled else ""
+        except Exception:
+            pass
 
     def _on_nav_completed(self, sender, e):
         page = self._page_of(sender)
@@ -661,26 +843,25 @@ class WindowsBrowser:
         self._rebuild_bookmarks_bar()
 
     def _rebuild_bookmarks_bar(self):
-        self.bm_bar.Controls.Clear()
-        x = 6
+        self.bm_flow.Controls.Clear()
         if len(self._bookmarks) == 0:
             hint = WF.Label()
             hint.Text = "Закладок нет: Ctrl+D добавит текущую страницу"
-            hint.SetBounds(x, 7, 440, 18)
+            hint.AutoSize = True
+            hint.Margin = WF.Padding(6, 7, 6, 0)
             hint.ForeColor = System.Drawing.Color.Gray
-            self.bm_bar.Controls.Add(hint)
+            self.bm_flow.Controls.Add(hint)
             return
         for bm in self._bookmarks:
             b = WF.Button()
             b.Text = (bm.get("title") or bm.get("url"))[:28]
             b.AutoSize = True
-            b.SetBounds(x, 2, b.PreferredSize.Width + 14, 26)
             b.FlatStyle = WF.FlatStyle.Flat
             b.FlatAppearance.BorderSize = 0
+            b.Margin = WF.Padding(2, 2, 2, 2)
             url = bm.get("url")
             b.Click += lambda *a, u=url: self._go(u)
-            self.bm_bar.Controls.Add(b)
-            x += b.Width + 2
+            self.bm_flow.Controls.Add(b)
 
     # ------------------------------------------------------------ клавиатура
 
@@ -736,18 +917,10 @@ class WindowsBrowser:
             self._on_reload()
             e.Handled = True
         elif k == WF.Keys.F11:
-            try:
-                if self._fullscreen:
-                    self.form.FormBorderStyle = WF.FormBorderStyle.Sizable
-                    self.form.WindowState = WF.FormWindowState.Normal
-                else:
-                    # FormBorderStyle.None: None — ключевое слово Python,
-                    # имя члена enum достаём getattr-ом
-                    self.form.FormBorderStyle = getattr(WF.FormBorderStyle, "None")
-                    self.form.WindowState = WF.FormWindowState.Maximized
-                self._fullscreen = not self._fullscreen
-            except Exception:
-                pass
+            self._toggle_fullscreen()
+            e.Handled = True
+        elif k == WF.Keys.Escape and self._fullscreen:
+            self._toggle_fullscreen()      # Esc тоже выходит из полного экрана
             e.Handled = True
         elif k == WF.Keys.Escape:
             wv = self._active_webview()
@@ -756,6 +929,22 @@ class WindowsBrowser:
                     wv.Stop()
                 except Exception:
                     pass
+
+    def _toggle_fullscreen(self):
+        """F11/Esc: рамка+максимизация <-> безрамочный полный экран.
+        Тулбар на TableLayoutPanel сам растягивается на любую ширину."""
+        try:
+            if self._fullscreen:
+                self.form.FormBorderStyle = WF.FormBorderStyle.Sizable
+                self.form.WindowState = WF.FormWindowState.Normal
+            else:
+                # FormBorderStyle.None: None — ключевое слово Python,
+                # имя члена enum достаём getattr-ом
+                self.form.FormBorderStyle = getattr(WF.FormBorderStyle, "None")
+                self.form.WindowState = WF.FormWindowState.Maximized
+            self._fullscreen = not self._fullscreen
+        except Exception:
+            pass
 
     def _zoom(self, wv, delta):
         if not wv:

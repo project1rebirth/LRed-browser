@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lred_browser import paths, settings as S, bookmarks as B, history as H, session as SS, omnibox as O
+from lred_browser import adblock as AB
 
 PASS = FAIL = 0
 
@@ -213,6 +214,113 @@ try:
     check("start: start.html существует в пакете", sp is not None and sp.is_file())
     check("start: URI file://", (paths.start_page_uri() or "").startswith("file://"))
     check("start: дефолтная домашняя — about:start", S.DEFAULTS["homepage"] == "about:start")
+
+    # ---------- блокировщик на списках uBlock Origin (v1.2) ----------
+    check("adblock: дефолт включён", S.DEFAULTS["adblock"] is True)
+    (tmp / "settings.json").write_text('{"adblock": "да"}', encoding="utf-8")
+    check("adblock: битый флаг -> включён", S.load(tmp)["adblock"] is True)
+
+    check("adblock: !#if env_chromium", AB._eval_env("env_chromium") is True)
+    check("adblock: !#if env_firefox", AB._eval_env("env_firefox") is False)
+    check("adblock: !#if !env_mobile", AB._eval_env("!env_mobile") is True)
+    check("adblock: !#if && / ||",
+          AB._eval_env("env_chromium && env_firefox || !env_mobile") is True)
+
+    r = AB.parse_network_rule("||doubleclick.net^$script,image,third-party")
+    check("adblock: якорное правило с опциями",
+          r and r["hosts"] == ["doubleclick.net"] and r["types"] == {"script", "image"}
+          and r["third"] is True, str(r))
+    check("adblock: $domain= не конвертируется (WebKit не умеет)",
+          AB.parse_network_rule("@@||x.org^$domain=good.com") is None)
+    check("adblock: $popup не конвертируется",
+          AB.parse_network_rule("||x.org^$popup") is None)
+    check("adblock: $important распознан",
+          AB.parse_network_rule("||x.org^$important")["important"] is True)
+    check("adblock: процедурная косметика отброшена",
+          AB.parse_cosmetic_rule("a.ru##div:has-text(м)") is None)
+    check("adblock: доменная косметика",
+          AB.parse_cosmetic_rule("ya.ru##.promo") == (["ya.ru"], ".promo"))
+
+    # PyEngine (фолбэк-движок)
+    pe = AB.PyEngine(["\n".join([
+        "||blocked.example^",
+        "||ads.imp.example^$important",
+        "@@||skip.example^",
+        "/banner/*/img.png$image",
+        "##.gen-banner",
+        "ok.example##.site-ad",
+        "!#if (env_firefox)",
+        "||firefox-only.example^",
+        "!#endif",
+        "!#if (env_chromium)",
+        "||chromium-rule.example^",
+        "!#endif",
+    ])])
+    check("adblock/фолбэк: якорный домен",
+          pe.check_network_urls("https://x.blocked.example/a.js", "https://p.ru/", "script").matched)
+    check("adblock/фолбэк: генерик с типом",
+          pe.check_network_urls("https://s.com/banner/x/img.png", "https://s.com/", "image").matched)
+    check("adblock/фолбэк: тип не совпал — пропуск",
+          not pe.check_network_urls("https://s.com/banner/x/img.png", "https://s.com/", "script").matched)
+    check("adblock/фолбэк: исключение",
+          not pe.check_network_urls("https://a.skip.example/x.js", "https://p.ru/", "script").matched)
+    check("adblock/фолбэк: $important блокирует",
+          pe.check_network_urls("https://ads.imp.example/x", "https://p.ru/", "script").matched)
+    check("adblock/фолбэк: document не блокируется",
+          not pe.check_network_urls("https://x.blocked.example/", "", "document").matched)
+    check("adblock/фолбэк: env_firefox отсечён",
+          not pe.check_network_urls("https://firefox-only.example/x", "", "script").matched)
+    check("adblock/фолбэк: env_chromium включён",
+          pe.check_network_urls("https://chromium-rule.example/x", "", "script").matched)
+    sel = pe.hide_selectors("https://ok.example/page")
+    check("adblock/фолбэк: косметика generic+домен",
+          set(sel) == {".gen-banner", ".site-ad"}, str(sel))
+
+    # WebKit JSON
+    wj = json.loads(AB.build_webkit_json([
+        "||doubleclick.net^\n##.banner-ad\n@@||safe.org^\nya.ru##.promo\n"]))
+    kinds = [r["action"]["type"] for r in wj]
+    check("adblock/WebKit: все типы действий",
+          {"block", "css-display-none", "ignore-previous-rules"} <= set(kinds), str(kinds))
+    check("adblock/WebKit: исключения в конце", wj[-1]["action"]["type"] == "ignore-previous-rules")
+    check("adblock/WebKit: if-domain у якорного правила",
+          any(r["trigger"].get("if-domain") == ["*doubleclick.net"]
+              for r in wj if r["action"]["type"] == "block"))
+    check("adblock/WebKit: доменная косметика с if-domain",
+          any(r["action"].get("selector") == ".promo" and r["trigger"].get("if-domain") == ["*ya.ru"]
+              for r in wj if r["action"]["type"] == "css-display-none"))
+
+    # оркестратор Adblock на изолированной базе (не трогаем вшитую)
+    tmp2 = Path(tempfile.mkdtemp(prefix="lred_ab_"))
+    try:
+        ab = AB.Adblock(tmp2, enabled=True)
+        ab._cache_dir = tmp2 / "filters"
+        ab._bundled = tmp2 / "bundled"
+        ab._cache_dir.mkdir()
+        ab._bundled.mkdir()
+        (ab._cache_dir / "easylist.txt").write_text(
+            "||blocked.example^\n@@||skip.example^\n##.topbanner\nok.example##.ad-here\n",
+            encoding="utf-8")
+        ab.rebuild()
+        check("adblock: движок собран", ab.ready)
+        check("adblock: якорный домен блокируется",
+              ab.check("https://x.blocked.example/a.js", "https://page.ru/", "script") is True)
+        check("adblock: главная навигация не блокируется",
+              ab.check("https://x.blocked.example/", "", "document") is False)
+        ab.enabled = False
+        check("adblock: выключен — пропускает",
+              ab.check("https://x.blocked.example/a.js", "", "script") is False)
+        ab.enabled = True
+        css = ab.css_for("https://ok.example/page",
+                         classes=["topbanner", "ad-here"])
+        check("adblock: косметика домена + generic",
+              "topbanner" in css and "ad-here" in css, css[:120])
+        css2 = ab.css_for("https://other.example/page", classes=["topbanner"])
+        check("adblock: чужой домен — только generic",
+              "topbanner" in css2 and "ad-here" not in css2, css2[:120])
+        check("adblock: info() перечисляет правила", "правил" in ab.info(), ab.info())
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
 
     print(f"\nИТОГ: PASS={PASS} FAIL={FAIL}")
     sys.exit(1 if FAIL else 0)

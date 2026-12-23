@@ -5,7 +5,7 @@
 [![CI](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 
 ![LRed Browser on Linux (WebKit2GTK, CI screenshot)](docs/screenshot.png)
 
@@ -39,11 +39,17 @@ without waiting for a new browser release.
   History is local and capped (500 entries by default, 0 disables).
   Search engine is your choice: DuckDuckGo (default), Google, Yandex,
   Bing, Startpage.
+- **Ad-free by default** — a built-in ad blocker running on the
+  uBlock Origin filter lists (EasyList, EasyPrivacy, uBlock filters,
+  AdGuard RU — ~184 000 rules bundled, auto-refreshed weekly). Rust
+  engine (same one as Brave) with a pure-Python fallback. Toggle with
+  the **AB** toolbar button; right-click it to force a filter refresh.
 - **Keyboard-first** — full shortcut set, see below.
 
-## Features (v1.1.0)
+## Features (v1.2.0)
 
-Tabs (reorder on GTK, middle-click to close) · omnibox with honest
+Ad blocker on uBlock Origin lists (network rules + cosmetic filtering,
+no flash on page load) · tabs (reorder on GTK, middle-click to close) · omnibox with honest
 URL-vs-search detection (hosts, IPv4, IDN, localhost:port) and live
 suggestions (bookmarks, history, search row) · bookmarks bar with star
 toggle · lazy session restore (active tab loads immediately, the rest on

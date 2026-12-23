@@ -32,6 +32,7 @@ DEFAULTS = {
     "session_restore": True,
     "history_limit": 500,      # записей; 0 = не помнить историю
     "downloads_ask": False,    # v1: качать сразу в Downloads без вопросов
+    "adblock": True,           # v1.2: блокировщик на списках uBlock Origin
 }
 
 
@@ -58,6 +59,8 @@ def _validate(raw):
         out["history_limit"] = raw["history_limit"]
     if isinstance(raw.get("downloads_ask"), bool):
         out["downloads_ask"] = raw["downloads_ask"]
+    if isinstance(raw.get("adblock"), bool):
+        out["adblock"] = raw["adblock"]
     return out
 
 

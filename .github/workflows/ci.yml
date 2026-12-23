@@ -15,7 +15,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Юнит-тесты ядра (настройки/закладки/история/сессия/омнибокс)
+      - name: Движок блокировщика (adblock-rust)
+        run: pip install adblock
+      - name: Юнит-тесты ядра (настройки/закладки/история/сессия/омнибокс/блокировщик)
         run: python scripts/test_core.py
 
   gtk:

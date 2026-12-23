@@ -5,7 +5,7 @@
 [![CI](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml)
 ![Лицензия](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Версия](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.1.0-blue)
+![Версия](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.2.0-blue)
 
 ![LRed Browser в Linux (WebKit2GTK, скриншот из CI)](docs/screenshot.png)
 
@@ -39,10 +39,16 @@ JS-движок всегда свежий, как сама ОС, — сайты 
   История локальная и с лимитом (по умолчанию 500 записей, 0 = не
   помнить). Поисковик — на выбор: DuckDuckGo (по умолчанию), Google,
   Яндекс, Bing, Startpage.
+- **Без рекламы из коробки** — встроенный блокировщик на списках
+  uBlock Origin (EasyList, EasyPrivacy, uBlock filters, AdGuard RU —
+  ~184 000 правил вшито, автообновление раз в неделю). Движок —
+  adblock-rust (тот же, что у Brave) с питон-фолбэком. Кнопка **AB**
+  в тулбаре вкл/выкл; правый клик — «Обновить списки фильтров».
 
-## Возможности (v1.1.0)
+## Возможности (v1.2.0)
 
-Вкладки (перетаскивание в GTK, закрытие средним кликом) · омнибокс с
+Блокировщик рекламы на списках uBlock Origin (сетевые правила +
+косметика, без «вспышки» рекламы при отрисовке) · вкладки (перетаскивание в GTK, закрытие средним кликом) · омнибокс с
 честным распознаванием «адрес или поиск» (хосты, IPv4, IDN-домена,
 localhost с портом) и живыми подсказками (закладки, история, строка
 поиска) · панель закладок со звездой-переключателем · ленивое

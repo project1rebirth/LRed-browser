@@ -24,6 +24,14 @@ datas = [
     (os.path.join(ROOT, "lred_browser", "start.html"), "lred_browser"),
 ]
 
+# база блокировщика (списки uBlock Origin): assets/filters/*.txt ->
+# assets/filters в бандле (см. adblock.bundled_filters_dir)
+_filters_dir = os.path.join(ROOT, "assets", "filters")
+if os.path.isdir(_filters_dir):
+    for _f in sorted(os.listdir(_filters_dir)):
+        if _f.endswith(".txt"):
+            datas.append((os.path.join(_filters_dir, _f), "assets/filters"))
+
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],

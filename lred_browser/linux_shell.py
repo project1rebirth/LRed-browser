@@ -22,6 +22,7 @@ Esc), закладки (Ctrl+D — звезда, панель с правым к
 """
 import os
 import sys
+import threading
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -33,6 +34,7 @@ except ValueError:
 
 from gi.repository import Gdk, GLib, Gtk, Pango, WebKit2  # noqa: E402
 
+from . import adblock as adblock_mod          # noqa: E402
 from . import bookmarks as bookmarks_mod          # noqa: E402
 from . import history as history_mod              # noqa: E402
 from . import omnibox as omnibox_mod              # noqa: E402
@@ -50,15 +52,6 @@ _DIGITS = {k: i + 1 for i, k in enumerate(
 _DIGITS.update({k: i + 1 for i, k in enumerate(
     (Gdk.KEY_KP_1, Gdk.KEY_KP_2, Gdk.KEY_KP_3, Gdk.KEY_KP_4, Gdk.KEY_KP_5,
      Gdk.KEY_KP_6, Gdk.KEY_KP_7, Gdk.KEY_KP_8, Gdk.KEY_KP_9))})
-
-
-def _start_url(settings):
-    """about:start -> локальная стартовая страница start.html из пакета
-    (paths.start_page_uri); пусто -> то же; иначе как задано в настройках."""
-    hp = str(settings.get("homepage") or "").strip()
-    if hp in ("", "about:start"):
-        return paths.start_page_uri() or "about:blank"
-    return hp
 
 
 def _start_url(settings):
@@ -100,6 +93,13 @@ class LinuxBrowser:
         self._fullscreen = False
         self._history_dirty = False
         self._suggest_rows = []
+        # блокировщик на списках uBlock Origin: движок собирается в фоне,
+        # после готовности правила конвертируются в контент-фильтр WebKit
+        self._ab_filter = None
+        self._adblock = adblock_mod.Adblock(paths.data_dir(),
+                                            self.settings["adblock"])
+        self._adblock.on_ready = self._on_adblock_ready
+        self._adblock.start()
 
         self.win = Gtk.Window(title="LRed Browser")
         try:  # иконка окна: assets/icon.png в корне бандла/репо; нет файла — не падаем
@@ -126,6 +126,9 @@ class LinuxBrowser:
         self.btn_fwd = self._btn("→", "Вперёд (Alt+→)", self._on_fwd)
         self.btn_reload = self._btn("⟳", "Обновить (F5)", self._on_reload)
         self.btn_home = self._btn("⌂", "Домашняя страница", self._on_home)
+        self.btn_ab = self._btn("AB", "Блокировщик: загрузка базы…",
+                                self._on_ab_toggle)
+        self.btn_ab.connect("button-press-event", self._on_ab_menu)
         self.btn_star = self._btn("☆", "Закладка (Ctrl+D)", self._on_star)
         btn_tab = self._btn("+", "Новая вкладка (Ctrl+T)",
                             lambda *a: self.add_tab(_start_url(self.settings)))
@@ -138,7 +141,7 @@ class LinuxBrowser:
         self.omnibox.connect("key-press-event", self._on_omnibox_key)
         self.omnibox.connect("changed", self._on_omnibox_changed)
         for w in (self.btn_back, self.btn_fwd, self.btn_reload, self.btn_home,
-                  self.omnibox, self.btn_star, btn_tab):
+                  self.omnibox, self.btn_ab, self.btn_star, btn_tab):
             bar.pack_start(w, False, False, 0)
         vbox.pack_start(bar, False, False, 0)
 
@@ -303,6 +306,11 @@ class LinuxBrowser:
         wv.connect("close", self._on_webview_close, wv)
         wv.connect("scroll-event", self._on_scroll, wv)
         wv.connect("notify::progress", self._on_progress, wv)
+        if self._ab_filter is not None:
+            try:
+                wv.get_user_content_manager().add_filter(self._ab_filter)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ сигналы WebKit
 
@@ -435,6 +443,106 @@ class LinuxBrowser:
         self._fullscreen = bool(
             event.new_window_state & Gdk.WindowState.FULLSCREEN)
         return False
+
+    # ------------------------------------------------------------ блокировщик
+
+    def _all_webviews(self):
+        nb = getattr(self, "notebook", None)
+        if nb is None:
+            return
+        for i in range(nb.get_n_pages()):
+            wv = nb.get_nth_page(i)
+            if isinstance(wv, WebKit2.WebView):
+                yield wv
+
+    def _on_adblock_ready(self):
+        """Движок готов (фоновый поток): обновить тултип и собрать
+        контент-фильтр WebKit из наших правил."""
+        GLib.idle_add(self._update_ab_tooltip)
+        GLib.idle_add(self._build_webkit_filter)
+
+    def _update_ab_tooltip(self):
+        try:
+            self.btn_ab.set_tooltip_text(self._adblock.info())
+        except Exception:
+            pass
+        return False
+
+    def _build_webkit_filter(self):
+        """Правила -> JSON контент-фильтра (block / css-display-none /
+        ignore-previous-rules) -> компиляция UserContentFilterStore.
+        Старый WebKit без фильтров — просто пропускаем (косметика остаётся
+        доступной через сам движок на других платформах)."""
+        try:
+            if not self._adblock.enabled:
+                return False
+            from gi.repository import Gio
+            js = adblock_mod.webkit_json_for(self._adblock)
+            p = paths.data_dir() / "webkit_filters.json"
+            p.write_text(js, encoding="utf-8")
+            store = WebKit2.UserContentFilterStore(str(paths.data_dir()))
+            gfile = Gio.File.new_for_path(str(p))
+
+            def _saved(_src, res, _ud):
+                try:
+                    flt = _src.save_from_file_finish(res)
+                    self._ab_filter = flt
+                    for wv in self._all_webviews():
+                        try:
+                            wv.get_user_content_manager().add_filter(flt)
+                        except Exception:
+                            pass
+                except Exception as e:
+                    print(f"[adblock] фильтр WebKit: {e}", file=sys.stderr)
+
+            store.save_from_file("lred-adblock", gfile, None, _saved, None)
+        except AttributeError as e:
+            print(f"[adblock] WebKit без контент-фильтров: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"[adblock] фильтр WebKit не собран: {e}", file=sys.stderr)
+        return False
+
+    def _on_ab_toggle(self, *_):
+        self._adblock.enabled = not self._adblock.enabled
+        self.settings["adblock"] = self._adblock.enabled
+        settings_mod.save(self.settings, paths.data_dir())
+        if self._ab_filter is not None:
+            try:
+                for wv in self._all_webviews():
+                    ucm = wv.get_user_content_manager()
+                    if self._adblock.enabled:
+                        ucm.add_filter(self._ab_filter)
+                    else:
+                        ucm.remove_filter(self._ab_filter)
+            except Exception:
+                pass
+        self._update_ab_tooltip()
+
+    def _on_ab_refresh(self, *_):
+        self.btn_ab.set_tooltip_text("Обновление списков фильтров…")
+
+        def _do():
+            try:
+                self._adblock.refresh(force=True)
+                self._adblock.rebuild()      # вызовет on_ready -> фильтр заново
+            except Exception:
+                pass
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_ab_menu(self, _btn, event):
+        """Правый клик по кнопке блокировщика: меню."""
+        if event.button != 3:
+            return False
+        menu = Gtk.Menu()
+        it_toggle = Gtk.MenuItem(label="Включить/Отключить блокировщик")
+        it_toggle.connect("activate", lambda *_: self._on_ab_toggle())
+        it_refresh = Gtk.MenuItem(label="Обновить списки фильтров")
+        it_refresh.connect("activate", lambda *_: self._on_ab_refresh())
+        menu.append(it_toggle)
+        menu.append(it_refresh)
+        menu.show_all()
+        menu.popup_at_pointer(None)
+        return True
 
     # ------------------------------------------------------------ навигация
 
