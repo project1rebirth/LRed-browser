@@ -14,10 +14,13 @@ DLL движка лежат в libs/ (MIT, Microsoft.Web.WebView2 SDK) — ре�
 создаётся уже в нём; главный поток ждёт Join и возвращает код выхода.
 
 Возможности и горячие клавиши — зеркально Linux-оболочке: вкладки
-(Ctrl+T/W/Tab, средний клик по корешку = закрыть), омнибокс (Ctrl+L),
-Alt+←/→, F5, Esc, Ctrl+D закладка, Ctrl+±/0 зум (Ctrl+колесо обрабатывает
-сам WebView2), загрузки — штатная панель WebView2, сессия/история/закладки
-— общее ядро lred_browser (портативно, data/ рядом с приложением).
+(Ctrl+T/W/Tab, средний клик по корешку = закрыть, Ctrl+Shift+T — вернуть
+закрытую, Ctrl+1..9 — по номеру, F11 — полный экран), омнибокс (Ctrl+L,
+подсказки: закладки + история + поиск), Alt+←/→, F5, Esc, Ctrl+D закладка,
+Ctrl+±/0 зум (Ctrl+колесо обрабатывает сам WebView2), загрузки — штатная
+панель WebView2, сессия (ленивое восстановление + автосохранение каждые
+30с)/история/закладки — общее ядро lred_browser (портативно, data/ рядом
+с приложением).
 
 --smoke для CI: грузим URL, сверяем заголовок с маркером, exit 0/1/2.
 """
@@ -76,6 +79,9 @@ from . import settings as settings_mod                  # noqa: E402
 ZOOM_STEP = 0.1
 ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
 
+# Ctrl+1..9 → вкладка по номеру (9 — последняя, как в больших браузерах)
+_DIGITS = {getattr(WF.Keys, f"D{i}"): i for i in range(1, 10)}
+
 
 class WindowsBrowser:
     """Конструктор лёгкий (только параметры): весь WinForms-UI строится
@@ -99,6 +105,14 @@ class WindowsBrowser:
         self._tt = None
         self._smoke_wv = None
         self._smoke_done = False
+        # UI-состояние (наполняется в _build):
+        self.closed = None
+        self._deferred = {}           # TabPage → URL отложенной загрузки
+        self._fullscreen = False
+        self._history_dirty = False
+        self._suggest_rows = []
+        self._suggest_click = False
+        self._autosave_timer = None
 
     # ================================================================ запуск
 
@@ -127,6 +141,7 @@ class WindowsBrowser:
         self._bookmarks = bookmarks_mod.Bookmarks.load(paths.data_dir())
         self._history = history_mod.History.load(
             paths.data_dir(), self._settings["history_limit"])
+        self.closed = session_mod.ClosedStack()
 
         self.form = WF.Form()
         self.form.Text = "LRed Browser"
@@ -150,7 +165,22 @@ class WindowsBrowser:
         self.omnibox = WF.TextBox()
         self.omnibox.SetBounds(162, 8, 872, 24)
         self.omnibox.KeyDown += self._on_omnibox_key
+        self.omnibox.TextChanged += self._on_omnibox_text_changed
+        self.omnibox.Leave += self._on_omnibox_leave
         bar.Controls.Add(self.omnibox)
+
+        # --- подсказки омнибокса (закладки/история/поиск) ---
+        # ListBox поверх контента под строкой; фокус остаётся в TextBox,
+        # выделение двигаем сами (Down/Up/Enter), клик — через MouseDown-флаг
+        self.suggest = WF.ListBox()
+        self.suggest.Visible = False
+        self.suggest.TabStop = False
+        self.suggest.BorderStyle = WF.BorderStyle.FixedSingle
+        self.suggest.IntegralHeight = False
+        self.suggest.ItemHeight = 22
+        self.suggest.MouseDown += self._on_suggest_mousedown
+        self.suggest.Click += self._on_suggest_click
+        self.form.Controls.Add(self.suggest)
 
         # --- панель закладок ---
         self.bm_bar = WF.Panel()
@@ -163,7 +193,7 @@ class WindowsBrowser:
         self.tabs.Dock = WF.DockStyle.Fill
         self.tabs.Padding = WF.Padding(10)      # Padding-структура, не Point
         self.tabs.MouseClick += self._on_tabs_mouse
-        self.tabs.SelectedIndexChanged += lambda *a: self._sync_chrome()
+        self.tabs.SelectedIndexChanged += self._on_selected_changed
 
         self.form.Controls.Add(self.tabs)
         self.form.Controls.Add(self.bm_bar)
@@ -186,10 +216,13 @@ class WindowsBrowser:
         elif self._settings["session_restore"]:
             sess = session_mod.Session.load(paths.data_dir())
             if not sess.empty:
-                for t in sess.tabs:
-                    self.add_tab(t.get("url"))
-                self.tabs.SelectedIndex = min(sess.active,
-                                              self.tabs.TabPages.Count - 1)
+                # ленивое восстановление: активная вкладка грузится сразу,
+                # остальные — при первом показе (быстрый старт, меньше ОЗУ)
+                active = min(sess.active, len(sess.tabs) - 1)
+                for i, t in enumerate(sess.tabs):
+                    self.add_tab(t.get("url"), defer=i != active,
+                                 title=t.get("title") or None)
+                self.tabs.SelectedIndex = active
             else:
                 self.add_tab(self._settings["homepage"])
         else:
@@ -202,6 +235,13 @@ class WindowsBrowser:
         self.timer.Interval = 700
         self.timer.Tick += lambda *a: self._sync_chrome()
         self.timer.Start()
+
+        # автосохранение сессии/истории: краш или kill больше не
+        # теряет открытые вкладки
+        self._autosave_timer = WF.Timer()
+        self._autosave_timer.Interval = 30000
+        self._autosave_timer.Tick += self._on_autosave
+        self._autosave_timer.Start()
 
     # ------------------------------------------------------------ UI-хелперы
 
@@ -227,14 +267,18 @@ class WindowsBrowser:
 
     # ------------------------------------------------------------ вкладки
 
-    def add_tab(self, url=None, focus=True):
-        page = WF.TabPage("Новая вкладка")
+    def add_tab(self, url=None, focus=True, defer=False, title=None):
+        """Новая вкладка. defer=True: URL в page.Tag, загрузка при первом
+        показе вкладки (ленивое восстановление сессии)."""
+        page = WF.TabPage(title or "Новая вкладка")
         wv = WebView2()
         wv.Dock = WF.DockStyle.Fill
         page.Controls.Add(wv)
         self.tabs.TabPages.Add(page)
         self._wire(wv)
-        if url:
+        if url and defer:
+            page.Tag = str(url)
+        elif url:
             try:
                 wv.Source = Uri(url)
             except Exception as e:
@@ -247,19 +291,51 @@ class WindowsBrowser:
         wv.NavigationCompleted += self._on_nav_completed
         wv.CoreWebView2InitializationCompleted += self._on_core_ready
 
-    def _active_webview(self):
-        page = self.tabs.SelectedTab
-        if page is None or page.Controls.Count == 0:
+    def _wv_of(self, page):
+        """WebView2 внутри TabPage (или None)."""
+        if page is None:
             return None
         for ctrl in page.Controls:
             if isinstance(ctrl, WebView2):
                 return ctrl
         return None
 
+    def _active_webview(self):
+        page = self.tabs.SelectedTab
+        if page is None or page.Controls.Count == 0:
+            return None
+        return self._wv_of(page)
+
+    def _on_selected_changed(self, *a):
+        """Смена вкладки: отложенная — стартуем загрузку; потом синк хрома."""
+        try:
+            page = self.tabs.SelectedTab
+            url = page.Tag if page is not None else None
+            if url:
+                page.Tag = None
+                wv = self._wv_of(page)
+                if wv:
+                    wv.Source = Uri(str(url))
+        except Exception as ex:
+            print(f"[tab] отложенная загрузка: {ex}", file=sys.stderr)
+        self._sync_chrome()
+
     def _close_tab(self, page):
+        try:
+            wv = self._wv_of(page)
+            url = str(page.Tag or "") or (str(wv.Source) if wv else "")
+            self.closed.push(url)
+        except Exception:
+            pass
         self.tabs.TabPages.Remove(page)
         if self.tabs.TabPages.Count == 0:
             self.add_tab(self._settings["homepage"])
+
+    def _reopen_closed(self):
+        """Ctrl+Shift+T: вернуть последнюю закрытую вкладку."""
+        url = self.closed.pop()
+        if url:
+            self.add_tab(url)
 
     def _on_tabs_mouse(self, sender, e):
         """Средний клик по корешку = закрыть вкладку."""
@@ -320,7 +396,8 @@ class WindowsBrowser:
                 pass
         try:
             if e.IsSuccess:
-                self._history.add(str(sender.Source), self._doc_title(sender))
+                if self._history.add(str(sender.Source), self._doc_title(sender)):
+                    self._history_dirty = True
         except Exception:
             pass
         # smoke: страница догрузилась — сверяем заголовок с ретраями
@@ -386,18 +463,122 @@ class WindowsBrowser:
         url = omnibox_mod.normalize(
             text, settings_mod.ENGINES[self._settings["search_engine"]])
         if wv and url:
+            self._open_url(url, wv)
+
+    def _open_url(self, url, wv):
+        """Загрузить URL, закрыть подсказки, вернуть фокус странице."""
+        try:
+            self._hide_suggest()
             wv.Source = Uri(url)
+            self.form.ActiveControl = wv
+        except Exception as ex:
+            print(f"[nav] {ex}", file=sys.stderr)
+
+    # ------------------------------------------------------------ подсказки
+
+    def _on_omnibox_text_changed(self, sender, *a):
+        """Подсказки только при наборе руками: программная установка текста
+        (_sync_chrome) идёт без фокуса в поле."""
+        if self.form.ActiveControl is self.omnibox:
+            self._update_suggestions()
+        elif self.suggest.Visible:
+            self._hide_suggest()
+
+    def _update_suggestions(self):
+        engine = self._settings["search_engine"]
+        rows = omnibox_mod.suggest(
+            self.omnibox.Text, self._history.items, list(self._bookmarks),
+            settings_mod.ENGINES[engine], settings_mod.ENGINE_NAMES[engine])
+        self._suggest_rows = rows
+        self.suggest.BeginUpdate()
+        try:
+            self.suggest.Items.Clear()
+            for r in rows:
+                if r["kind"] == "search":
+                    item = "Искать «{}» — {}".format(
+                        r["title"], settings_mod.ENGINE_NAMES[engine])
+                else:
+                    item = "{}   ({})".format(r["title"], r["url"])
+                self.suggest.Items.Add(item)
+        finally:
+            self.suggest.EndUpdate()
+        if rows:
+            self._place_suggest()
+            self.suggest.SelectedIndex = 0
+            self.suggest.Visible = True
+            self.suggest.BringToFront()
+        else:
+            self._hide_suggest()
+
+    def _place_suggest(self):
+        """Позиционировать дропдаун под омнибоксом (в координатах формы)."""
+        try:
+            pt = self.omnibox.Parent.PointToScreen(
+                Point(self.omnibox.Left, self.omnibox.Bottom))
+            loc = self.form.PointToClient(pt)
+            h = min(22 * max(1, len(self._suggest_rows)) + 4, 240)
+            self.suggest.SetBounds(loc.X, loc.Y, self.omnibox.Width, h)
+        except Exception:
+            pass
+
+    def _hide_suggest(self, *a):
+        self.suggest.Visible = False
+        self._suggest_click = False
+
+    def _on_omnibox_leave(self, *a):
+        """Фокус ушёл из строки: прячем, НО клик по подсказке должен успеть
+        сработать — решение через очередь сообщений (MouseDownListBox
+        обрабатывается раньше отложенного вызова)."""
+        try:
+            self.form.BeginInvoke(WF.MethodInvoker(self._maybe_hide_suggest))
+        except Exception:
+            self._hide_suggest()
+
+    def _maybe_hide_suggest(self):
+        if not self._suggest_click:
+            self._hide_suggest()
+
+    def _on_suggest_mousedown(self, *a):
+        self._suggest_click = True
+
+    def _on_suggest_click(self, *a):
+        idx = self.suggest.SelectedIndex
+        if 0 <= idx < len(self._suggest_rows):
+            wv = self._active_webview()
+            if wv:
+                self._open_url(self._suggest_rows[idx]["url"], wv)
+                return
+        self._hide_suggest()
 
     def _on_omnibox_key(self, sender, e):
         if e.KeyCode == WF.Keys.Enter:
-            self._go(self.omnibox.Text)
+            if self.suggest.Visible and self.suggest.SelectedIndex >= 0:
+                idx = self.suggest.SelectedIndex
+                wv = self._active_webview()
+                if wv:
+                    self._open_url(self._suggest_rows[idx]["url"], wv)
+            else:
+                self._go(self.omnibox.Text)
+            e.Handled = True
+            e.SuppressKeyPress = True
+        elif e.KeyCode in (WF.Keys.Down, WF.Keys.Up) \
+                and self.suggest.Visible and self._suggest_rows:
+            n = len(self._suggest_rows)
+            idx = self.suggest.SelectedIndex + (1 if e.KeyCode == WF.Keys.Down else -1)
+            if 0 <= idx < n:
+                self.suggest.SelectedIndex = idx
             e.Handled = True
             e.SuppressKeyPress = True
         elif e.KeyCode == WF.Keys.Escape:
-            wv = self._active_webview()
-            if wv:
-                self.omnibox.Text = str(wv.Source)
-                self.form.ActiveControl = wv
+            if self.suggest.Visible:
+                self._hide_suggest()     # первый Esc — закрыть подсказки
+                e.Handled = True
+                e.SuppressKeyPress = True
+            else:
+                wv = self._active_webview()
+                if wv:
+                    self.omnibox.Text = str(wv.Source)
+                    self.form.ActiveControl = wv
 
     # ------------------------------------------------------------ закладки
 
@@ -439,7 +620,10 @@ class WindowsBrowser:
 
     def _on_key(self, sender, e):
         k, ctrl, alt = e.KeyCode, e.Control, e.Alt
-        if ctrl and k == WF.Keys.T:
+        if ctrl and e.Shift and k == WF.Keys.T:
+            self._reopen_closed()
+            e.Handled = True
+        elif ctrl and k == WF.Keys.T:
             self.add_tab()
             e.Handled = True
         elif ctrl and k == WF.Keys.W:
@@ -458,6 +642,12 @@ class WindowsBrowser:
             n = self.tabs.TabPages.Count
             if n:
                 self.tabs.SelectedIndex = (self.tabs.SelectedIndex + 1) % n
+            e.Handled = True
+        elif ctrl and k in self._DIGITS:
+            n = self.tabs.TabPages.Count
+            if n:
+                d = self._DIGITS[k]
+                self.tabs.SelectedIndex = n - 1 if d == 9 else d - 1
             e.Handled = True
         elif ctrl and k in (WF.Keys.Oemplus, WF.Keys.Add):
             self._zoom(self._active_webview(), ZOOM_STEP)
@@ -478,6 +668,20 @@ class WindowsBrowser:
             e.Handled = True
         elif k == WF.Keys.F5:
             self._on_reload()
+            e.Handled = True
+        elif k == WF.Keys.F11:
+            try:
+                if self._fullscreen:
+                    self.form.FormBorderStyle = WF.FormBorderStyle.Sizable
+                    self.form.WindowState = WF.FormWindowState.Normal
+                else:
+                    # FormBorderStyle.None: None — ключевое слово Python,
+                    # имя члена enum достаём getattr-ом
+                    self.form.FormBorderStyle = getattr(WF.FormBorderStyle, "None")
+                    self.form.WindowState = WF.FormWindowState.Maximized
+                self._fullscreen = not self._fullscreen
+            except Exception:
+                pass
             e.Handled = True
         elif k == WF.Keys.Escape:
             wv = self._active_webview()
@@ -518,17 +722,33 @@ class WindowsBrowser:
         except Exception:
             pass    # до инициализации ядра часть свойств недоступна — ок
 
+    # ------------------------------------------------------------ сессия
+
+    def _collect_tabs(self):
+        """Вкладки {url, title} для сессии (отложенные — с их URL)."""
+        tabs = []
+        for page in self.tabs.TabPages:
+            wv = self._wv_of(page)
+            url = str(page.Tag or "") or (str(wv.Source) if wv else "")
+            tabs.append({"url": url, "title": page.Text or ""})
+        return tabs, self.tabs.SelectedIndex
+
+    def _save_session(self):
+        tabs, active = self._collect_tabs()
+        session_mod.Session().save(paths.data_dir(), tabs, active)
+
+    def _on_autosave(self, *a):
+        """Каждые 30с: сессия всегда + история, если было что добавить."""
+        self._save_session()
+        if self._history_dirty:
+            self._history.save(paths.data_dir())
+            self._history_dirty = False
+
     # ------------------------------------------------------------ выход
 
     def _on_form_closed(self, *a):
         try:
-            tabs = []
-            for page in self.tabs.TabPages:
-                for ctrl in page.Controls:
-                    if isinstance(ctrl, WebView2):
-                        tabs.append({"url": str(ctrl.Source), "title": ""})
-            session_mod.Session().save(paths.data_dir(), tabs,
-                                       self.tabs.SelectedIndex)
+            self._save_session()
             self._history.save(paths.data_dir())
         except Exception as e:
             print(f"[exit] сессия не сохранена: {e}", file=sys.stderr)

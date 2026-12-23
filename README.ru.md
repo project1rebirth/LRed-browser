@@ -5,7 +5,7 @@
 [![CI](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml)
 ![Лицензия](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Версия](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.0.0-blue)
+![Версия](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.1.0-blue)
 
 ![LRed Browser в Linux (WebKit2GTK, скриншот из CI)](docs/screenshot.png)
 
@@ -40,20 +40,26 @@ JS-движок всегда свежий, как сама ОС, — сайты 
   помнить). Поисковик — на выбор: DuckDuckGo (по умолчанию), Google,
   Яндекс, Bing, Startpage.
 
-## Возможности (v1.0.0)
+## Возможности (v1.1.0)
 
 Вкладки (перетаскивание в GTK, закрытие средним кликом) · омнибокс с
 честным распознаванием «адрес или поиск» (хосты, IPv4, IDN-домена,
-localhost с портом) · панель закладок со звездой-переключателем ·
-восстановление сессии · загрузки · зум · ссылка под курсором в статус-баре.
+localhost с портом) и живыми подсказками (закладки, история, строка
+поиска) · панель закладок со звездой-переключателем · ленивое
+восстановление сессии (активная вкладка грузится сразу, остальные — по
+первому клику) с автосохранением каждые 30 с · загрузки · зум · ссылка
+под курсором в статус-баре.
 
 | Горячие клавиши | Действие |
 |---|---|
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | новая вкладка / закрыть / следующая |
+| `Ctrl+Shift+T` | вернуть закрытую вкладку |
+| `Ctrl+1..9` | вкладка по номеру (9 — последняя) |
 | `Ctrl+L` | омнибокс (выделить всё) |
 | `Ctrl+D` | закладка вкл/выкл |
 | `Alt+←` / `Alt+→` | назад / вперёд |
 | `F5` / `Esc` | обновить / стоп |
+| `F11` | полный экран |
 | `Ctrl+ +` / `Ctrl+ -` / `Ctrl+0` | зум больше / меньше / сброс |
 | `Ctrl+колесо` | зум |
 
@@ -80,7 +86,7 @@ python3 main.py
 ```
 main.py ──► lred_browser/
             ├── paths.py, settings.py, bookmarks.py,   ← ядро: чистый Python,
-            │   history.py, session.py, omnibox.py        50 юнит-тестов
+            │   history.py, session.py, omnibox.py        69 юнит-тестов
             ├── linux_shell.py    GTK3 + WebKit2GTK (4.1/4.0)
             └── windows_shell.py  WinForms + WebView2 (pythonnet, STA-поток)
 ```
@@ -105,8 +111,7 @@ JS меняет заголовок, приложение сверяет марк
 ## Планы
 
 Портативная сборка exe (PyInstaller) · поиск по странице · лёгкая
-блокировка рекламы · оболочка macOS (WKWebView) · отказоустойчивая
-запись сессии.
+блокировка рекламы · оболочка macOS (WKWebView).
 
 ## Лицензия
 

@@ -63,3 +63,35 @@ class Session:
             Session._path(data_dir).unlink(missing_ok=True)
         except Exception:
             pass
+
+
+class ClosedStack:
+    """Стек недавно закрытых вкладок (Ctrl+Shift+T).
+
+    Сознательно НЕ персистится: «вернуть вкладку» — запрос внутри живой
+    сессии, между запусками браузера список не нужен (и не пугает того,
+    кто запускается «чистым»). Правила:
+    - about:blank и пустые URL не запоминаются (восстанавливать нечего);
+    - подряд тот же URL не дублируется (двойное Ctrl+W — один возврат);
+    - лимит: старые вытесняются за пределы cap."""
+
+    def __init__(self, items=None, cap=20):
+        self.cap = max(1, int(cap))
+        self._items = [str(u) for u in (items or []) if u]
+
+    def push(self, url):
+        url = str(url or "").strip()
+        if not url or url in SKIP_URLS:
+            return False
+        if self._items and self._items[-1] == url:
+            return False
+        self._items.append(url)
+        if len(self._items) > self.cap:
+            del self._items[0]
+        return True
+
+    def pop(self):
+        return self._items.pop() if self._items else None
+
+    def __len__(self):
+        return len(self._items)

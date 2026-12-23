@@ -79,3 +79,66 @@ def normalize(text, engine_url_tpl):
     if looks_like_host(s):
         return "https://" + s
     return engine_url_tpl.format(q=quote_plus(s))
+
+
+# ------------------------------------------------------------ подсказки
+
+def _match_score(low, url, title):
+    """Оценка совпадения запроса (casefolded) с URL/заголовком. 0 = нет."""
+    url_l = str(url or "").casefold()
+    title_l = str(title or "").casefold()
+    if url_l.startswith(low) or title_l.startswith(low):
+        return 100                    # префикс — самое вероятное намерение
+    if low in url_l:
+        return 80
+    if low in title_l:
+        return 60
+    # «котики вк» → оба слова встречаются в url или заголовке (мешок слов)
+    words = [w for w in low.split() if w]
+    if len(words) > 1 and all(w in url_l + " " + title_l for w in words):
+        return 40
+    return 0
+
+
+def suggest(text, history, bookmarks, engine_url_tpl, engine_name, max_rows=8):
+    """Подсказки омнибокса: закладки + история + строка поиска.
+
+    Правила честные, как и в normalize:
+    - пустой текст или текст со схемой (уже URL) → ничего, не мешаем;
+    - закладка всегда весит чуть больше истории с тем же совпадением;
+    - свежая история выше старой (позиция в списке);
+    - дубликат по URL один (закладка вытесняет историю);
+    - последняя строка — всегда поиск (даже если совпадений нет);
+    возвращает list[dict] {"kind": "bookmark"|"history"|"search", "title", "url"}
+    без UI-контекста — отрисовка на стороне оболочки."""
+    s = str(text or "").strip()
+    if not s or SCHEME_RE.match(s):
+        return []
+    max_rows = max(2, int(max_rows))
+    best = {}                             # url → (score, kind, title)
+    for b in bookmarks or []:
+        url = str(b.get("url") or "")
+        if not url:
+            continue
+        score = _match_score(s.casefold(), url, b.get("title"))
+        if score:
+            cand = (score + 2, "bookmark", str(b.get("title") or url))
+            prev = best.get(url)
+            if prev is None or prev[0] < cand[0]:
+                best[url] = cand
+    for i, h in enumerate(history or []):
+        url = str(h.get("url") or "")
+        if not url:
+            continue
+        score = _match_score(s.casefold(), url, h.get("title"))
+        if score:
+            cand = (score - i * 0.5, "history", str(h.get("title") or url))
+            prev = best.get(url)
+            if prev is None or (prev[1] != "bookmark" and prev[0] < cand[0]):
+                best[url] = cand
+    ranked = sorted(best.items(), key=lambda kv: kv[1][0], reverse=True)
+    rows = [{"kind": k, "title": t, "url": u}
+            for u, (sc, k, t) in ranked[:max_rows - 1]]
+    rows.append({"kind": "search", "title": s,
+                 "url": engine_url_tpl.format(q=quote_plus(s))})
+    return rows

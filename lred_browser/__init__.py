@@ -3,4 +3,4 @@
 Windows: WebView2 (Chromium, обновляется Windows Update — JS всегда свежий).
 Linux:   WebKit2GTK (обновляется вместе с системой).
 """
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -6,11 +6,14 @@
   сайты не ломаются от устаревшего рантайма между релизами браузера.
   Хост при этом тонкий: никакого вшитого Chromium, память экономится.
 
-Возможности v1: вкладки (создание/закрытие/перетаскивание, Ctrl+T/W/Tab),
-омнибокс (URL/поиск, прогресс загрузки в поле, Ctrl+L), назад/вперёд/
-обновить/домой (Alt+←/→, F5, Esc), закладки (Ctrl+D — звезда, панель с
-правым кликом), локальная история с лимитом, восстановление сессии,
-загрузки в ~/Downloads, зум (Ctrl+±/0, Ctrl+колесо), статус-бар со
+Возможности v1: вкладки (создание/закрытие/перетаскивание, Ctrl+T/W/Tab,
+Ctrl+Shift+T — вернуть закрытую, Ctrl+1..9 — по номеру, F11 — полный
+экран), омнибокс (URL/поиск, прогресс загрузки в поле, Ctrl+L, подсказки:
+закладки + история + поиск), назад/вперёд/обновить/домой (Alt+←/→, F5,
+Esc), закладки (Ctrl+D — звезда, панель с правым кликом), локальная
+история с лимитом, восстановление сессии (ленивое: активная вкладка
+грузится сразу, остальные — при первом показе) с автосохранением каждые
+30с, загрузки в ~/Downloads, зум (Ctrl+±/0, Ctrl+колесо), статус-бар со
 ссылкой под курсором.
 
 Режим --smoke (CI): загрузить URL, дождаться окончания, сверить заголовок
@@ -39,6 +42,14 @@ from . import settings as settings_mod             # noqa: E402
 ZOOM_STEP = 0.1
 ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
 
+# Ctrl+1..9 → вкладка по номеру (9 — последняя, как в больших браузерах)
+_DIGITS = {k: i + 1 for i, k in enumerate(
+    (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3, Gdk.KEY_4, Gdk.KEY_5,
+     Gdk.KEY_6, Gdk.KEY_7, Gdk.KEY_8, Gdk.KEY_9))}
+_DIGITS.update({k: i + 1 for i, k in enumerate(
+    (Gdk.KEY_KP_1, Gdk.KEY_KP_2, Gdk.KEY_KP_3, Gdk.KEY_KP_4, Gdk.KEY_KP_5,
+     Gdk.KEY_KP_6, Gdk.KEY_KP_7, Gdk.KEY_KP_8, Gdk.KEY_KP_9))})
+
 
 class LinuxBrowser:
     """Окно браузера: тулбар + панель закладок + Notebook вкладок + статус."""
@@ -51,12 +62,18 @@ class LinuxBrowser:
         self.smoke_url, self.smoke_marker = smoke or (None, None)
         self.screenshot_path = screenshot
         self._omnibox_focused = False
+        self.closed = session_mod.ClosedStack()   # Ctrl+Shift+T
+        self._deferred = {}        # WebView → {"url","title"} отложенных
+        self._fullscreen = False
+        self._history_dirty = False
+        self._suggest_rows = []
 
         self.win = Gtk.Window(title="LRed Browser")
         self.win.set_default_size(1150, 760)
         self.win.connect("delete-event", self._on_delete)
         self.win.connect("destroy", Gtk.main_quit)
         self.win.connect("key-press-event", self._on_key)
+        self.win.connect("window-state-event", self._on_state)
 
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
@@ -76,10 +93,30 @@ class LinuxBrowser:
         self.omnibox.connect("focus-in-event", self._on_omnibox_focus_in)
         self.omnibox.connect("focus-out-event", self._on_omnibox_focus_out)
         self.omnibox.connect("key-press-event", self._on_omnibox_key)
+        self.omnibox.connect("changed", self._on_omnibox_changed)
         for w in (self.btn_back, self.btn_fwd, self.btn_reload, self.btn_home,
                   self.omnibox, self.btn_star, btn_tab):
             bar.pack_start(w, False, False, 0)
         vbox.pack_start(bar, False, False, 0)
+
+        # --- подсказки омнибокса (закладки/история/поиск) ---
+        self.suggest_pop = Gtk.Popover()
+        self.suggest_pop.set_relative_to(self.omnibox)
+        self.suggest_pop.set_position(Gtk.PositionType.BOTTOM)
+        self.suggest_pop.set_modal(False)
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        try:
+            sc.set_max_content_height(300)
+            sc.set_propagate_natural_height(True)
+        except Exception:
+            pass
+        sc.set_min_content_width(560)
+        self.suggest_list = Gtk.ListBox()
+        self.suggest_list.set_activate_on_single_click(True)
+        self.suggest_list.connect("row-activated", self._on_suggest_activated)
+        sc.add(self.suggest_list)
+        self.suggest_pop.add(sc)
 
         # --- панель закладок ---
         self.bm_bar = Gtk.Box(spacing=2)
@@ -129,13 +166,20 @@ class LinuxBrowser:
         elif self.settings["session_restore"]:
             sess = session_mod.Session.load(paths.data_dir())
             if not sess.empty:
-                for t in sess.tabs:
-                    self.add_tab(t.get("url"))
-                self.notebook.set_current_page(min(sess.active,
-                                                   self.notebook.get_n_pages() - 1))
+                # ленивое восстановление: активная вкладка грузится сразу,
+                # остальные — при первом показе (быстрый старт, меньше ОЗУ)
+                active = min(sess.active, len(sess.tabs) - 1)
+                for i, t in enumerate(sess.tabs):
+                    self.add_tab(t.get("url"), defer=i != active,
+                                 title=t.get("title") or None)
+                self.notebook.set_current_page(active)
                 opened = True
         if not opened and not self.smoke_url:
             self.add_tab(self.settings["homepage"])
+
+        # автосохранение сессии/истории: краш или kill больше не
+        # теряет открытые вкладки
+        GLib.timeout_add_seconds(30, self._autosave)
 
     # ------------------------------------------------------------ UI-хелперы
 
@@ -149,13 +193,18 @@ class LinuxBrowser:
 
     # ------------------------------------------------------------ вкладки
 
-    def add_tab(self, url=None, webview=None, focus=True):
-        """Новая вкладка: WebKit2.WebView + корешок с крестиком."""
+    def add_tab(self, url=None, webview=None, focus=True, defer=False, title=None):
+        """Новая вкладка: WebKit2.WebView + корешок с крестиком.
+
+        defer=True: URL запомнен, но загрузка отложена до первого показа
+        вкладки; корешок сразу носит сохранённый заголовок."""
         wv = webview or self._make_webview()
         self._wire(wv)
-        if url:
+        if url and defer:
+            self._deferred[wv] = {"url": url, "title": str(title or "")}
+        elif url:
             wv.load_uri(url)
-        self.notebook.append_page(wv, self._tab_label("Новая вкладка", wv))
+        self.notebook.append_page(wv, self._tab_label(title or "Новая вкладка", wv))
         self.notebook.set_tab_reorderable(wv, True)
         if focus:
             self.notebook.set_current_page(self.notebook.page_num(wv))
@@ -236,7 +285,8 @@ class LinuxBrowser:
 
     def _on_load_changed(self, _wv, event, wv):
         if event == WebKit2.LoadEvent.COMMITTED:
-            self.history.add(wv.get_uri() or "", wv.get_title() or "")
+            if self.history.add(wv.get_uri() or "", wv.get_title() or ""):
+                self._history_dirty = True
         elif event == WebKit2.LoadEvent.FINISHED:
             if self._active_webview() is wv:
                 self.omnibox.set_progress_fraction(0.0)
@@ -299,6 +349,8 @@ class LinuxBrowser:
         idx = self.notebook.page_num(wv)
         if idx < 0:
             return
+        d = self._deferred.pop(wv, None) or {}
+        self.closed.push(d.get("url") or wv.get_uri() or "")
         self.notebook.remove_page(idx)
         if self.notebook.get_n_pages() == 0:
             self.add_tab(self.settings["homepage"])   # браузер без вкладок не живёт
@@ -317,9 +369,29 @@ class LinuxBrowser:
                         return True
         return False
 
-    def _on_switch_page(self, _nb, _page, _page_num):
+    def _on_switch_page(self, _nb, page, _page_num):
         # сигнал приходит ДО переключения — хром обновим в следующем цикле
+        GLib.idle_add(self._load_deferred, page)
         GLib.idle_add(self._sync_chrome)
+
+    def _load_deferred(self, wv):
+        """Первый показ отложенной вкладки: стартуем загрузку."""
+        d = self._deferred.pop(wv, None)
+        if d and wv:
+            wv.load_uri(d["url"])
+        return False
+
+    def _reopen_closed(self):
+        """Ctrl+Shift+T: вернуть последнюю закрытую вкладку."""
+        url = self.closed.pop()
+        if url:
+            self.add_tab(url)
+
+    def _on_state(self, _win, event):
+        """WM тоже умеет полноэкранный режим — держим флаг честным."""
+        self._fullscreen = bool(
+            event.new_window_state & Gdk.WindowState.FULLSCREEN)
+        return False
 
     # ------------------------------------------------------------ навигация
 
@@ -339,8 +411,11 @@ class LinuxBrowser:
             return
         if wv.get_is_loading():
             wv.stop_loading()
-        else:
-            wv.reload()
+            return
+        if wv in self._deferred:
+            self._load_deferred(wv)     # отложенная вкладка: F5 = загрузить
+            return
+        wv.reload()
 
     def _on_home(self, *_):
         wv = self._active_webview()
@@ -349,11 +424,79 @@ class LinuxBrowser:
 
     def _on_omnibox_activate(self, _entry):
         wv = self._active_webview()
+        if wv and self.suggest_pop.get_visible():
+            row = self.suggest_list.get_selected_row()
+            if row is not None and getattr(row, "url", None):
+                self._open_url(row.url, wv)
+                return
         url = omnibox_mod.normalize(self.omnibox.get_text(),
                                     settings_mod.ENGINES[self.settings["search_engine"]])
         if wv and url:
-            wv.load_uri(url)
-            self.win.set_focus(wv)
+            self._open_url(url, wv)
+
+    def _open_url(self, url, wv):
+        """Загрузить URL, закрыть подсказки, вернуть фокус странице."""
+        self._deferred.pop(wv, None)   # отложенная вкладка получает явный URL
+        wv.load_uri(url)
+        self.suggest_pop.popdown()
+        self.win.set_focus(wv)
+
+    # ------------------------------------------------------------ подсказки
+
+    def _on_omnibox_changed(self, _entry):
+        self._update_suggestions()
+
+    def _update_suggestions(self):
+        """Перестроить дропдаун подсказок под текущий текст строки."""
+        if not self._omnibox_focused:
+            return                    # текст ставит _sync_chrome — не мешаем
+        engine = self.settings["search_engine"]
+        rows = omnibox_mod.suggest(
+            self.omnibox.get_text(), self.history.items, list(self.bookmarks),
+            settings_mod.ENGINES[engine], settings_mod.ENGINE_NAMES[engine])
+        self._suggest_rows = rows
+        for child in self.suggest_list.get_children():
+            self.suggest_list.remove(child)
+        for r in rows:
+            row = Gtk.ListBoxRow()
+            row.url = r["url"]
+            if r["kind"] == "search":
+                text = "Искать «{}» — {}".format(r["title"],
+                                                 settings_mod.ENGINE_NAMES[engine])
+                dim = ""
+            else:
+                text = r["title"]
+                dim = r["url"]
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=text)
+            lbl.set_xalign(0.0)
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_hexpand(True)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            box.pack_start(lbl, True, True, 0)
+            if dim:
+                d = Gtk.Label(label=dim)
+                d.set_xalign(0.0)
+                d.set_halign(Gtk.Align.START)
+                d.set_ellipsize(Pango.EllipsizeMode.END)
+                d.set_max_width_chars(44)
+                d.get_style_context().add_class("dim-label")
+                box.pack_start(d, False, False, 0)
+            row.add(box)
+            self.suggest_list.insert(row, -1)
+        if rows:
+            first = self.suggest_list.get_row_at_index(0)
+            if first:
+                self.suggest_list.select_row(first)
+            self.suggest_list.show_all()
+            self.suggest_pop.popup()
+        else:
+            self.suggest_pop.popdown()
+
+    def _on_suggest_activated(self, _list, row):
+        wv = self._active_webview()
+        if wv and getattr(row, "url", None):
+            self._open_url(row.url, wv)
 
     def _on_omnibox_focus_in(self, *_):
         self._omnibox_focused = True
@@ -362,10 +505,24 @@ class LinuxBrowser:
 
     def _on_omnibox_focus_out(self, *_):
         self._omnibox_focused = False
+        self.suggest_pop.popdown()
         return False
 
     def _on_omnibox_key(self, _entry, event):
+        if event.keyval in (Gdk.KEY_Down, Gdk.KEY_Up) \
+                and self.suggest_pop.get_visible():
+            lst = self.suggest_list
+            n = len(self._suggest_rows)
+            cur = lst.get_selected_row()
+            idx = cur.get_index() if cur else -1
+            idx += 1 if event.keyval == Gdk.KEY_Down else -1
+            if 0 <= idx < n:
+                lst.select_row(lst.get_row_at_index(idx))
+            return True
         if event.keyval == Gdk.KEY_Escape:
+            if self.suggest_pop.get_visible():
+                self.suggest_pop.popdown()   # первый Esc — закрыть подсказки
+                return True
             wv = self._active_webview()
             self.omnibox.set_text((wv.get_uri() or "") if wv else "")
             if wv:
@@ -491,6 +648,10 @@ class LinuxBrowser:
         ctrl = state & Gdk.ModifierType.CONTROL_MASK
         alt = state & Gdk.ModifierType.MOD1_MASK
         key = event.keyval
+        shift = state & Gdk.ModifierType.SHIFT_MASK
+        if ctrl and shift and key in (Gdk.KEY_T, Gdk.KEY_t):
+            self._reopen_closed()
+            return True
         if ctrl and key in (Gdk.KEY_T, Gdk.KEY_t):
             self.add_tab()
             return True
@@ -511,6 +672,13 @@ class LinuxBrowser:
                 self.notebook.set_current_page(
                     (self.notebook.get_current_page() + 1) % n)
             return True
+        if ctrl and key in self._DIGITS:
+            n = self.notebook.get_n_pages()
+            if n:
+                d = self._DIGITS[key]
+                target = n - 1 if d == 9 else d - 1
+                self.notebook.set_current_page(min(target, n - 1))
+            return True
         if ctrl and key in (Gdk.KEY_equal, Gdk.KEY_plus, Gdk.KEY_KP_Add):
             self._zoom(self._active_webview(), ZOOM_STEP)
             return True
@@ -530,6 +698,12 @@ class LinuxBrowser:
             return True
         if key == Gdk.KEY_F5:
             self._on_reload()
+            return True
+        if key == Gdk.KEY_F11:
+            if self._fullscreen:
+                self.win.unfullscreen()
+            else:
+                self.win.fullscreen()
             return True
         if key == Gdk.KEY_Escape:
             wv = self._active_webview()
@@ -552,15 +726,34 @@ class LinuxBrowser:
         self.win.set_title(f"{title or 'Загрузка…'} — LRed Browser")
         return False
 
-    # ------------------------------------------------------------ выход
+    # ------------------------------------------------------------ сессия
 
-    def _on_delete(self, *_):
+    def _collect_tabs(self):
+        """Вкладки {url, title} для сессии (отложенные — с их URL)."""
         tabs = []
         for i in range(self.notebook.get_n_pages()):
             wv = self.notebook.get_nth_page(i)
-            tabs.append({"url": wv.get_uri() or "", "title": wv.get_title() or ""})
-        session_mod.Session().save(paths.data_dir(), tabs,
-                                   self.notebook.get_current_page())
+            d = self._deferred.get(wv) or {}
+            tabs.append({"url": d.get("url") or wv.get_uri() or "",
+                         "title": d.get("title") or wv.get_title() or ""})
+        return tabs, self.notebook.get_current_page()
+
+    def _save_session(self):
+        tabs, active = self._collect_tabs()
+        session_mod.Session().save(paths.data_dir(), tabs, active)
+
+    def _autosave(self):
+        """Каждые 30с: сессия всегда + история, если было что добавить."""
+        self._save_session()
+        if self._history_dirty:
+            self.history.save(paths.data_dir())
+            self._history_dirty = False
+        return True                   # таймер живёт до выхода
+
+    # ------------------------------------------------------------ выход
+
+    def _on_delete(self, *_):
+        self._save_session()
         self.history.save(paths.data_dir())
         Gtk.main_quit()
         return False

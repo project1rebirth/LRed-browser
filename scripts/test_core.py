@@ -110,6 +110,22 @@ try:
     SS.Session.clear(tmp)
     check("session: clear", SS.Session.load(tmp).empty)
 
+    # ---------- стек закрытых вкладок ----------
+    cs = SS.ClosedStack()
+    check("closed: пустой pop -> None", cs.pop() is None)
+    check("closed: push url", cs.push("https://a.ru") is True)
+    cs.push("https://b.ru")
+    check("closed: LIFO", cs.pop() == "https://b.ru" and cs.pop() == "https://a.ru")
+    cs.push("https://a.ru")
+    check("closed: подряд тот же не дублируется", cs.push("https://a.ru") is False)
+    check("closed: about:blank не запоминается", cs.push("about:blank") is False)
+    check("closed: пустой не запоминается", cs.push("") is False)
+    cs2 = SS.ClosedStack(cap=3)
+    for u in ("https://1.ru", "https://2.ru", "https://3.ru", "https://4.ru"):
+        cs2.push(u)
+    check("closed: cap вытесняет старые", len(cs2) == 3, str(cs2._items))
+    check("closed: вернулась последняя", cs2.pop() == "https://4.ru")
+
     # ---------- омнибокс ----------
     ddg = S.ENGINES["duckduckgo"]
     SEARCH = object()   # сентинел: ожидаем поисковый URL
@@ -146,6 +162,45 @@ try:
     got = O.normalize("борщ рецепт", ddg)
     check("omnibox: поиск URL-кодирует кириллицу",
           got == "https://duckduckgo.com/?q=%D0%B1%D0%BE%D1%80%D1%89+%D1%80%D0%B5%D1%86%D0%B5%D0%BF%D1%82", f"got={got}")
+
+    # ---------- подсказки омнибокса ----------
+    hist = [
+        {"url": "https://habr.com/ru/all/", "title": "Хабр — главное", "ts": 3},
+        {"url": "https://python.org/downloads/", "title": "Download Python", "ts": 2},
+        {"url": "https://habr.com/ru/hubs/", "title": "Хабы Хабра", "ts": 1},
+    ]
+    bms = [{"url": "https://python.org", "title": "Python официальный"}]
+    rows = O.suggest("python", hist, bms, ddg, "DuckDuckGo")
+    check("suggest: строка поиска всегда последняя",
+          rows and rows[-1]["kind"] == "search"
+          and rows[-1]["url"].startswith("https://duckduckgo.com/?q=python"))
+    check("suggest: закладка выше истории",
+          rows[0]["kind"] == "bookmark" and rows[0]["url"] == "https://python.org",
+          str(rows[:2]))
+    rows = O.suggest("хабр", hist, [], ddg, "DuckDuckGo")
+    check("suggest: кириллица в заголовке находит обе статьи",
+          len([r for r in rows if r["kind"] == "history"]) == 2, str(rows))
+    rows = O.suggest("хабр", hist, [], ddg, "DuckDuckGo")
+    check("suggest: свежая история выше", rows[0]["url"] == "https://habr.com/ru/all/",
+          str(rows[:2]))
+    rows = O.suggest("python.org", hist, bms, ddg, "DuckDuckGo")
+    check("suggest: URL-префикс совпадение",
+          any(r["url"] == "https://python.org/downloads/" for r in rows if r["kind"] == "history"))
+    rows = O.suggest("download python", hist, [], ddg, "DuckDuckGo")
+    check("suggest: мешок слов по двум полям",
+          rows and rows[0]["kind"] == "history"
+          and rows[0]["url"] == "https://python.org/downloads/", str(rows[:1]))
+    check("suggest: пустой текст — ничего", O.suggest("", hist, bms, ddg, "D") == [])
+    check("suggest: схема — не мешаем", O.suggest("https://ya.ru", hist, bms, ddg, "D") == [])
+    rows = O.suggest("совсем не то", hist, bms, ddg, "DuckDuckGo")
+    check("suggest: без совпадений только поиск",
+          len(rows) == 1 and rows[0]["kind"] == "search")
+    rows = O.suggest("python", hist, bms, ddg, "DuckDuckGo", max_rows=3)
+    check("suggest: max_rows ограничивает", len(rows) == 3 and rows[-1]["kind"] == "search",
+          str(rows))
+    rows = O.suggest("хабр", hist + hist, [], ddg, "DuckDuckGo")
+    check("suggest: дедуп по url", len([r for r in rows if "habr" in r["url"]]) == 2,
+          str(rows))
 
     # ---------- пути ----------
     check("paths: download_dir существует", paths.download_dir().exists())

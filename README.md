@@ -5,7 +5,7 @@
 [![CI](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/project1rebirth/LRed-browser/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 
 ![LRed Browser on Linux (WebKit2GTK, CI screenshot)](docs/screenshot.png)
 
@@ -41,20 +41,25 @@ without waiting for a new browser release.
   Bing, Startpage.
 - **Keyboard-first** — full shortcut set, see below.
 
-## Features (v1.0.0)
+## Features (v1.1.0)
 
 Tabs (reorder on GTK, middle-click to close) · omnibox with honest
-URL-vs-search detection (handles hosts, IPv4, IDN, localhost:port) ·
-bookmarks bar with star toggle · session restore · downloads · zoom ·
-link-under-cursor status line · per-engine search.
+URL-vs-search detection (hosts, IPv4, IDN, localhost:port) and live
+suggestions (bookmarks, history, search row) · bookmarks bar with star
+toggle · lazy session restore (active tab loads immediately, the rest on
+first click) with 30 s autosave · downloads · zoom · link-under-cursor
+status line · per-engine search.
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | new tab / close tab / next tab |
+| `Ctrl+Shift+T` | reopen last closed tab |
+| `Ctrl+1..9` | switch to tab by number (9 = last) |
 | `Ctrl+L` | focus omnibox (select all) |
 | `Ctrl+D` | toggle bookmark |
 | `Alt+←` / `Alt+→` | back / forward |
 | `F5` / `Esc` | reload / stop |
+| `F11` | full screen |
 | `Ctrl+ +` / `Ctrl+ -` / `Ctrl+0` | zoom in / out / reset |
 | `Ctrl+wheel` | zoom |
 
@@ -82,7 +87,7 @@ Optional: pass URLs on the command line — `python main.py example.org`.
 ```
 main.py ──► lred_browser/
             ├── paths.py, settings.py, bookmarks.py,   ← core: pure Python,
-            │   history.py, session.py, omnibox.py        50 unit tests
+            │   history.py, session.py, omnibox.py        69 unit tests
             ├── linux_shell.py    GTK3 + WebKit2GTK (4.1/4.0)
             └── windows_shell.py  WinForms + WebView2 (pythonnet, STA thread)
 ```
@@ -107,7 +112,7 @@ HTML + CSS + JS engine in one command on both platforms.
 ## Roadmap
 
 Portable exe packaging (PyInstaller) · find-in-page · light ad blocking ·
-macOS shell (WKWebView) · crash-safe session writes.
+macOS shell (WKWebView).
 
 ## License
 
