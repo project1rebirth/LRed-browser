@@ -20,6 +20,7 @@ Esc), закладки (Ctrl+D — звезда, панель с правым к
 с маркером, выйти 0/1; таймаут 30с → 2. Одной командой проверяются и GTK,
 и WebKit, и JavaScript.
 """
+import os
 import sys
 
 import gi
@@ -69,6 +70,15 @@ class LinuxBrowser:
         self._suggest_rows = []
 
         self.win = Gtk.Window(title="LRed Browser")
+        try:  # иконка окна: assets/icon.png в корне бандла/репо; нет файла — не падаем
+            _assets = os.path.join(
+                getattr(sys, "_MEIPASS", None)
+                or os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "assets", "icon.png")
+            if os.path.isfile(_assets):
+                Gtk.Window.set_default_icon_from_file(_assets)
+        except Exception:
+            pass
         self.win.set_default_size(1150, 760)
         self.win.connect("delete-event", self._on_delete)
         self.win.connect("destroy", Gtk.main_quit)

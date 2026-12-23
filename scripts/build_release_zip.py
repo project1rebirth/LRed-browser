@@ -21,7 +21,8 @@ OUT = REPO / "dist"
 OUT.mkdir(exist_ok=True)
 
 COMMON = ["main.py", "VERSION", "README.md", "README.ru.md",
-          "LICENSE", "CHANGELOG.md"]
+          "LICENSE", "CHANGELOG.md",
+          "assets/icon.ico", "assets/icon.png"]
 PKG = "lred_browser"
 
 BAT = """@echo off
@@ -74,7 +75,12 @@ DATA
   Settings/bookmarks/history/session: ~/.lred-browser (Windows) or
   ~/.config/lred-browser (Linux, XDG). Downloads go to ~/Downloads.
 
-Optional URLs on the command line: { 'run_lred.bat example.org' if False else 'run_lred.bat example.org  /  ./run_lred.sh example.org' }
+READY-MADE EXE
+  A portable LRedBrowser.exe (Python + WebView2 SDK inside, with the app
+  icon, no install) is attached to the GitHub release:
+  https://github.com/project1rebirth/LRed-browser/releases
+
+Optional URLs on the command line: run_lred.bat example.org  /  ./run_lred.sh example.org
 License: MIT (see LICENSE). Source: https://github.com/project1rebirth/LRed-browser
 """
 

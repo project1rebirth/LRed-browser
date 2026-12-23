@@ -28,8 +28,12 @@ import os
 import sys
 
 # --- .NET: DLL из libs/ (SDK WebView2 + нативный загрузчик) ---
+# В замороженном exe (PyInstaller) бандл-корень лежит в sys._MEIPASS,
+# рядом с ним же — libs/ и assets/ из datas спеки packaging/lred_browser.spec.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_LIBS = os.path.join(os.path.dirname(_HERE), "libs")
+_BUNDLE = getattr(sys, "_MEIPASS", None) or os.path.dirname(_HERE)
+_LIBS = os.path.join(_BUNDLE, "libs")
+_ASSETS = os.path.join(_BUNDLE, "assets")
 if os.path.isdir(_LIBS):
     if _LIBS not in sys.path:
         sys.path.append(_LIBS)              # управляемые DLL обёрток
@@ -66,7 +70,7 @@ import System.Drawing                                   # noqa: E402
 import System.Threading                                 # noqa: E402
 import System.Windows.Forms as WF                       # noqa: E402
 from System import Uri                                  # noqa: E402
-from System.Drawing import Point, Size                  # noqa: E402
+from System.Drawing import Icon, Point, Size            # noqa: E402
 from Microsoft.Web.WebView2.WinForms import WebView2    # noqa: E402
 
 from . import bookmarks as bookmarks_mod                # noqa: E402
@@ -81,6 +85,18 @@ ZOOM_MIN, ZOOM_MAX = 0.3, 3.0
 
 # Ctrl+1..9 → вкладка по номеру (9 — последняя, как в больших браузерах)
 _DIGITS = {getattr(WF.Keys, f"D{i}"): i for i in range(1, 10)}
+
+
+def _app_icon():
+    """Иконка окна/таскбара: assets/icon.ico из бандла (или из корня репо).
+    None — файл не найден: остаётся системная иконка формы, не падаем."""
+    path = os.path.join(_ASSETS, "icon.ico")
+    if not os.path.isfile(path):
+        return None
+    try:
+        return Icon(path)
+    except Exception:
+        return None
 
 
 class WindowsBrowser:
@@ -145,6 +161,9 @@ class WindowsBrowser:
 
         self.form = WF.Form()
         self.form.Text = "LRed Browser"
+        _ico = _app_icon()
+        if _ico is not None:
+            self.form.Icon = _ico
         self.form.Size = Size(1180, 800)
         self.form.StartPosition = WF.FormStartPosition.CenterScreen
         self.form.KeyPreview = True

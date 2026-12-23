@@ -1,6 +1,17 @@
 name: release
 
+# Релизная сборка на пуш тега v*:
+#   prepare — читает версию (тег или VERSION) и создаёт release заранее,
+#             чтобы джобы не гонялись за POST /releases (гонка = 422);
+#   zips    — ubuntu: портативные zip исходников (Win c SDK DLL + bat,
+#             Linux c sh-лаунчером);
+#   win-exe — windows-latest: PyInstaller (onedir, иконка, pythonnet +
+#             SDK WebView2 внутри), 7z -mx=9, attach к тому же релизу.
+# workflow_dispatch — ручной прогон для отладки упаковки (без релиза, если
+# тег не существует, prepare всё создаст от текущей VERSION).
+
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
@@ -8,7 +19,32 @@ permissions:
   contents: write
 
 jobs:
-  attach:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          v=$(python3 packaging/read_version.py)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$v"
+
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          gh api repos/${{ github.repository }}/releases \
+            -f tag_name="v$v" -f name="LRed Browser v$v" \
+            -f draft=false -f prerelease=false >/dev/null 2>&1 \
+            || echo "release v$v уже существует — ок"
+
+  zips:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,19 +53,48 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build portable zips
+      - name: Build portable source zips
         run: python3 scripts/build_release_zip.py
 
-      - name: Attach to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          files: dist/LRedBrowser_*.zip
+          fail_on_unmatched_files: true
+
+  win-exe:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
         run: |
-          set -e
-          # релиз должен существовать; если тег запушили без релиза — создаём
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-               --verify-tag --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/*.zip \
-             --repo "$GITHUB_REPOSITORY" --clobber
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-             --json assets --jq '.assets[].name'
+          python -m pip install --upgrade pip
+          pip install pythonnet pyinstaller
+
+      - name: Build portable EXE
+        run: pyinstaller --noconfirm --clean packaging/lred_browser.spec
+
+      - name: README_FIRST (SmartScreen — подписи нет, честно объясняем)
+        shell: pwsh
+        run: Copy-Item packaging/README_FIRST.txt dist/LRedBrowser/README_FIRST.txt
+
+      - name: Pack portable folder (7z -mx=9 — ассет качается быстрее)
+        shell: pwsh
+        run: |
+          $v = "${{ needs.prepare.outputs.version }}"
+          7z a -tzip -mx=9 -mfb=258 -mpass=15 "dist/LRedBrowser_v${v}_win64_portable.zip" dist/LRedBrowser/* | Out-Null
+          Get-ChildItem "dist/LRedBrowser_v${v}_win64_portable.zip" | ForEach-Object { Write-Host ("{0} = {1} MB" -f $_.Name, [math]::Round($_.Length/1MB,1)) }
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          files: dist/LRedBrowser_*_win64_portable.zip
+          fail_on_unmatched_files: true

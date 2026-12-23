@@ -65,6 +65,9 @@ status line · per-engine search.
 
 ## Run from source
 
+> Or grab the ready-made portable **exe** (Python and WebView2 SDK
+> bundled, no install) from the Releases page — source zips live there too.
+
 **Windows** (WebView2 runtime ships with Windows 10/11; SDK DLLs are
 included in `libs/`):
 
@@ -111,8 +114,7 @@ HTML + CSS + JS engine in one command on both platforms.
 
 ## Roadmap
 
-Portable exe packaging (PyInstaller) · find-in-page · light ad blocking ·
-macOS shell (WKWebView).
+Find-in-page · light ad blocking · macOS shell (WKWebView).
 
 ## License
 

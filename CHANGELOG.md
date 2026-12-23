@@ -1,3 +1,23 @@
+# v1.1.1 — иконка и портативный exe
+
+- **Иконка приложения** (assets/icon.ico + icon.png): нарисованный скриптом
+  `scripts/make_browser_icon.py` знак — тёмный тайл #14171c, окно браузера с
+  тулбаром и красной «L». Используется в exe (значок файла, окно, таскбар)
+  и в GTK-окне (`set_default_icon_from_file`); нет файла — молча остаётся
+  системная иконка.
+- **Портативный exe** (release.yml, job win-exe): windows-latest собирает
+  PyInstaller (onedir `LRedBrowser/`, console=False, icon) с pythonnet и
+  SDK-библиотеками WebView2 внутри + README_FIRST про SmartScreen (подписи
+  кода нет — честно объясняем, как запускать). Вешается на тот же релиз,
+  что и zip исходников.
+- pythonnet под PyInstaller идёт штатными хуками pyinstaller-hooks-contrib
+  (hook-clr: Python.Runtime.dll; hook-clr_loader: ffi-DLLs); спека
+  `packaging/lred_browser.spec` — onedir вместо onefile: мгновенный старт,
+  нативный WebView2Loader.dll рядом с exe находит загрузчик Windows.
+- windows_shell: пути бандла из sys._MEIPASS (libs/, assets/); GTK-оболочка
+  ставит иконку окна, обе оболочки не падают без файла иконки.
+- zip исходников теперь содержат assets/; INSTALL.txt ссылается на готовый exe.
+
 # v1.1.0 — подсказки омнибокса, ленивая сессия, быстрые клавиши
 
 ## Новое
