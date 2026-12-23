@@ -70,6 +70,20 @@ def _start_url(settings):
     return hp
 
 
+def _wp(wv, name):
+    """Свойство WebKit-объекта независимо от версии GIR: в webkit2gtk 2.46+
+    deprecated get_*-аксессоры выпилены из интроспекции ('WebView' object has
+    no attribute 'get_is_loading'), свойства же (wv.props.*) работают и на
+    новых, и на старых версиях. Порядок: метод -> свойство."""
+    m = getattr(wv, "get_" + name, None)
+    if m is not None:
+        try:
+            return m()
+        except Exception:
+            pass
+    return getattr(wv.props, name)
+
+
 class LinuxBrowser:
     """Окно браузера: тулбар + панель закладок + Notebook вкладок + статус."""
 
@@ -270,7 +284,7 @@ class LinuxBrowser:
     def _make_webview(self):
         wv = WebKit2.WebView()
         try:
-            st = wv.get_settings()
+            st = _wp(wv, "settings")
             st.set_enable_developer_extras(False)
         except Exception:
             pass
@@ -285,7 +299,7 @@ class LinuxBrowser:
         wv.connect("notify::is-loading", self._on_loading, wv)
         wv.connect("load-changed", self._on_load_changed, wv)
         wv.connect("create", self._on_create, wv)
-        wv.connect("mouse-target-changed", self._on_mouse_target, wv)
+        wv.connect("mouse-target-changed", self._on_mouse_target)
         wv.connect("close", self._on_webview_close, wv)
         wv.connect("scroll-event", self._on_scroll, wv)
         wv.connect("notify::progress", self._on_progress, wv)
@@ -293,7 +307,7 @@ class LinuxBrowser:
     # ------------------------------------------------------------ сигналы WebKit
 
     def _on_title(self, _wv, _pspec, wv):
-        title = wv.get_title() or "Новая вкладка"
+        title = _wp(wv, "title") or "Новая вкладка"
         lbl = self._tab_title_label(wv)
         if lbl:
             lbl.set_text(title)
@@ -303,23 +317,23 @@ class LinuxBrowser:
 
     def _on_uri(self, _wv, _pspec, wv):
         if self._active_webview() is wv and not self._omnibox_focused:
-            self.omnibox.set_text(wv.get_uri() or "")
+            self.omnibox.set_text(_wp(wv, "uri") or "")
 
     def _on_loading(self, _wv, _pspec, wv):
         if self._active_webview() is wv:
-            loading = wv.get_is_loading()
+            loading = _wp(wv, "is_loading")
             self.btn_reload.set_label("✕" if loading else "⟳")
             self.btn_reload.set_tooltip_text("Остановить (Esc)" if loading
                                              else "Обновить (F5)")
 
     def _on_load_changed(self, _wv, event, wv):
         if event == WebKit2.LoadEvent.COMMITTED:
-            if self.history.add(wv.get_uri() or "", wv.get_title() or ""):
+            if self.history.add(_wp(wv, "uri") or "", _wp(wv, "title") or ""):
                 self._history_dirty = True
         elif event == WebKit2.LoadEvent.FINISHED:
             if self._active_webview() is wv:
                 self.omnibox.set_progress_fraction(0.0)
-            if self.smoke_url and (wv.get_uri() or "").startswith(self.smoke_url):
+            if self.smoke_url and (_wp(wv, "uri") or "").startswith(self.smoke_url):
                 GLib.idle_add(self._smoke_check, wv)
 
     def _on_create(self, _wv, src):
@@ -379,7 +393,7 @@ class LinuxBrowser:
         if idx < 0:
             return
         d = self._deferred.pop(wv, None) or {}
-        self.closed.push(d.get("url") or wv.get_uri() or "")
+        self.closed.push(d.get("url") or _wp(wv, "uri") or "")
         self.notebook.remove_page(idx)
         if self.notebook.get_n_pages() == 0:
             self.add_tab(_start_url(self.settings))   # браузер без вкладок не живёт
@@ -438,7 +452,7 @@ class LinuxBrowser:
         wv = self._active_webview()
         if not wv:
             return
-        if wv.get_is_loading():
+        if _wp(wv, "is_loading"):
             wv.stop_loading()
             return
         if wv in self._deferred:
@@ -553,7 +567,7 @@ class LinuxBrowser:
                 self.suggest_pop.popdown()   # первый Esc — закрыть подсказки
                 return True
             wv = self._active_webview()
-            self.omnibox.set_text((wv.get_uri() or "") if wv else "")
+            self.omnibox.set_text((_wp(wv, "uri") or "") if wv else "")
             if wv:
                 self.win.set_focus(wv)
             return True
@@ -571,10 +585,10 @@ class LinuxBrowser:
         wv = self._active_webview()
         if not wv:
             return
-        url = wv.get_uri()
+        url = _wp(wv, "uri")
         if not url or url == "about:blank":
             return
-        now_starred = self.bookmarks.toggle(url, wv.get_title() or url)
+        now_starred = self.bookmarks.toggle(url, _wp(wv, "title") or url)
         self.bookmarks.save(paths.data_dir())
         self.btn_star.set_label("★" if now_starred else "☆")
         self._rebuild_bookmarks_bar()
@@ -736,7 +750,7 @@ class LinuxBrowser:
             return True
         if key == Gdk.KEY_Escape:
             wv = self._active_webview()
-            if wv and wv.get_is_loading():
+            if wv and _wp(wv, "is_loading"):
                 wv.stop_loading()
         return False
 
@@ -748,10 +762,10 @@ class LinuxBrowser:
             return False
         self.btn_back.set_sensitive(wv.can_go_back())
         self.btn_fwd.set_sensitive(wv.can_go_forward())
-        self.btn_star.set_label("★" if self.bookmarks.has(wv.get_uri() or "") else "☆")
+        self.btn_star.set_label("★" if self.bookmarks.has(_wp(wv, "uri") or "") else "☆")
         if not self._omnibox_focused:
-            self.omnibox.set_text(wv.get_uri() or "")
-        title = wv.get_title()
+            self.omnibox.set_text(_wp(wv, "uri") or "")
+        title = _wp(wv, "title")
         self.win.set_title(f"{title or 'Загрузка…'} — LRed Browser")
         return False
 
@@ -763,8 +777,8 @@ class LinuxBrowser:
         for i in range(self.notebook.get_n_pages()):
             wv = self.notebook.get_nth_page(i)
             d = self._deferred.get(wv) or {}
-            tabs.append({"url": d.get("url") or wv.get_uri() or "",
-                         "title": d.get("title") or wv.get_title() or ""})
+            tabs.append({"url": d.get("url") or _wp(wv, "uri") or "",
+                         "title": d.get("title") or _wp(wv, "title") or ""})
         return tabs, self.notebook.get_current_page()
 
     def _save_session(self):
@@ -790,7 +804,7 @@ class LinuxBrowser:
     # ------------------------------------------------------------ smoke (CI)
 
     def _smoke_check(self, wv):
-        title = wv.get_title() or ""
+        title = _wp(wv, "title") or ""
         if self.smoke_marker in title:
             print(f"SMOKE OK: заголовок = {title!r}")
             if self.screenshot_path:
