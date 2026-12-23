@@ -43,7 +43,7 @@ try:
                                        '"history_limit":-5,"session_restore":"да"}', encoding="utf-8")
     bad = S.load(tmp)
     check("settings: битые значения откатываются к дефолтам",
-          bad["search_engine"] == "duckduckgo" and bad["homepage"] == "https://duckduckgo.com"
+          bad["search_engine"] == "duckduckgo" and bad["homepage"] == "about:start"
           and bad["history_limit"] == 500 and bad["session_restore"] is True, str(bad))
 
     (tmp / "settings.json").write_text("{это не json", encoding="utf-8")
@@ -207,6 +207,12 @@ try:
     d = paths.data_dir()
     check("paths: data_dir записуем", (d / ".write-probe").write_text("ok") is not None)
     (d / ".write-probe").unlink()
+
+    # ---------- локальная стартовая страница (v1.1.2) ----------
+    sp = paths.start_page()
+    check("start: start.html существует в пакете", sp is not None and sp.is_file())
+    check("start: URI file://", (paths.start_page_uri() or "").startswith("file://"))
+    check("start: дефолтная домашняя — about:start", S.DEFAULTS["homepage"] == "about:start")
 
     print(f"\nИТОГ: PASS={PASS} FAIL={FAIL}")
     sys.exit(1 if FAIL else 0)

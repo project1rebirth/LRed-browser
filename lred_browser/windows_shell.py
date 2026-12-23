@@ -26,6 +26,7 @@ Ctrl+±/0 зум (Ctrl+колесо обрабатывает сам WebView2), �
 """
 import os
 import sys
+from datetime import datetime
 
 # --- .NET: DLL из libs/ (SDK WebView2 + нативный загрузчик) ---
 # В замороженном exe (PyInstaller) бандл-корень лежит в sys._MEIPASS,
@@ -72,6 +73,7 @@ import System.Windows.Forms as WF                       # noqa: E402
 from System import Uri                                  # noqa: E402
 from System.Drawing import Icon, Point, Size            # noqa: E402
 from Microsoft.Web.WebView2.WinForms import WebView2    # noqa: E402
+from Microsoft.Web.WebView2.Core import CoreWebView2Environment  # noqa: E402
 
 from . import bookmarks as bookmarks_mod                # noqa: E402
 from . import history as history_mod                    # noqa: E402
@@ -99,6 +101,16 @@ def _app_icon():
         return None
 
 
+def _start_url(settings):
+    """URL стартовой страницы: about:start -> локальный start.html из пакета
+    (открывается мгновенно и без сети); пусто -> то же; иначе как задано
+    в настройках (может быть http(s)/file/about:blank)."""
+    hp = str(settings.get("homepage") or "").strip()
+    if hp in ("", "about:start"):
+        return paths.start_page_uri() or "about:blank"
+    return hp
+
+
 class WindowsBrowser:
     """Конструктор лёгкий (только параметры): весь WinForms-UI строится
     в run() на STA-потоке — см. docstring модуля."""
@@ -114,6 +126,9 @@ class WindowsBrowser:
         self.bm_bar = None
         self.btn_back = self.btn_fwd = self.btn_reload = None
         self.btn_home = self.btn_star = None
+        self._chrome_sig = None        # кеш для early-out в _sync_chrome
+        self._moving = False           # идёт перетаскивание/ресайз окна
+        self._runtime_logged = False
         self.timer = None
         self._bookmarks = None
         self._history = None
@@ -168,6 +183,10 @@ class WindowsBrowser:
         self.form.StartPosition = WF.FormStartPosition.CenterScreen
         self.form.KeyPreview = True
         self.form.KeyDown += self._on_key
+        # модальный цикл перетаскивания продолжает качать WM_TIMER — на
+        # время драга останавливаем таймерный синк, иначе окно лагает
+        self.form.ResizeBegin += lambda *a: self._set_moving(True)
+        self.form.ResizeEnd += lambda *a: self._set_moving(False)
         self.form.FormClosed += self._on_form_closed
 
         # --- тулбар ---
@@ -180,7 +199,7 @@ class WindowsBrowser:
         self.btn_home = self._btn(bar, "⌂", "Домашняя страница", self._on_home, 122)
         self.btn_star = self._btn(bar, "☆", "Закладка (Ctrl+D)", self._on_star, 1050)
         self.btn_tab = self._btn(bar, "+", "Новая вкладка (Ctrl+T)",
-                                 lambda *a: self.add_tab(), 1088)
+                                 lambda *a: self.add_tab(_start_url(self._settings)), 1088)
         self.omnibox = WF.TextBox()
         self.omnibox.SetBounds(162, 8, 872, 24)
         self.omnibox.KeyDown += self._on_omnibox_key
@@ -243,9 +262,9 @@ class WindowsBrowser:
                                  title=t.get("title") or None)
                 self.tabs.SelectedIndex = active
             else:
-                self.add_tab(self._settings["homepage"])
+                self.add_tab(_start_url(self._settings))
         else:
-            self.add_tab(self._settings["homepage"])
+            self.add_tab(_start_url(self._settings))
 
         self._rebuild_bookmarks_bar()
 
@@ -302,6 +321,7 @@ class WindowsBrowser:
                 wv.Source = Uri(url)
             except Exception as e:
                 print(f"[tab] некорректный URL {url}: {e}", file=sys.stderr)
+                self._log(f"tab bad url {url}: {e}")
         if focus:
             self.tabs.SelectedIndex = self.tabs.TabPages.Count - 1
         return wv
@@ -348,7 +368,7 @@ class WindowsBrowser:
             pass
         self.tabs.TabPages.Remove(page)
         if self.tabs.TabPages.Count == 0:
-            self.add_tab(self._settings["homepage"])
+            self.add_tab(_start_url(self._settings))
 
     def _reopen_closed(self):
         """Ctrl+Shift+T: вернуть последнюю закрытую вкладку."""
@@ -368,14 +388,32 @@ class WindowsBrowser:
     # ------------------------------------------------------------ события WebView2
 
     def _on_core_ready(self, sender, e):
-        """Ядро готово: window.open → новая вкладка; WebMessage → smoke-вердикт."""
+        """Ядро готово: window.open → новая вкладка; WebMessage → smoke-вердикт.
+        Не готово — сообщаем об этом явно (заголовок + лог), а не молча
+        белый экран, как это было в v1.1.1."""
         try:
             if e.IsSuccess and sender.CoreWebView2 is not None:
                 core = sender.CoreWebView2
                 core.NewWindowRequested += self._on_new_window
                 core.WebMessageReceived += self._on_web_message
+                if not self._runtime_logged:
+                    self._runtime_logged = True
+                    try:
+                        v = CoreWebView2Environment.GetAvailableBrowserVersionString()
+                        self._log(f"core ready: webview2 runtime {v}")
+                    except Exception as ex:
+                        self._log(f"core ready, RUNTIME VERSION UNKNOWN: {ex}")
+            else:
+                err = (getattr(e, "InitializationException", None)
+                       or getattr(e, "ErrorCode", "?"))
+                self._log(f"CORE FAILED: IsSuccess=False ({err})")
+                page = self._page_of(sender)
+                if page is not None:
+                    page.Text = "⚠ движок не запустился"
+                self.form.Text = "Движок WebView2 не запустился — log.txt в каталоге данных"
         except Exception as ex:
             print(f"[core] init: {ex}", file=sys.stderr)
+            self._log(f"core init exception: {ex}")
 
     def _on_web_message(self, sender, args):
         """JS сам сообщил (window.chrome.webview.postMessage) — прямой
@@ -417,6 +455,15 @@ class WindowsBrowser:
             if e.IsSuccess:
                 if self._history.add(str(sender.Source), self._doc_title(sender)):
                     self._history_dirty = True
+            else:
+                err = getattr(e, "WebErrorStatus", "?")
+                self._log(f"nav fail: {sender.Source} err={err}")
+                if page is not None:
+                    page.Text = "⚠ не открылось"
+                try:
+                    self.form.Text = f"Не открылось ({err}) — LRed Browser"
+                except Exception:
+                    pass
         except Exception:
             pass
         # smoke: страница догрузилась — сверяем заголовок с ретраями
@@ -475,7 +522,7 @@ class WindowsBrowser:
     def _on_home(self, *a):
         wv = self._active_webview()
         if wv:
-            wv.Source = Uri(self._settings["homepage"])
+            wv.Source = Uri(_start_url(self._settings))
 
     def _go(self, text):
         wv = self._active_webview()
@@ -643,7 +690,7 @@ class WindowsBrowser:
             self._reopen_closed()
             e.Handled = True
         elif ctrl and k == WF.Keys.T:
-            self.add_tab()
+            self.add_tab(_start_url(self._settings))
             e.Handled = True
         elif ctrl and k == WF.Keys.W:
             page = self.tabs.SelectedTab
@@ -722,24 +769,58 @@ class WindowsBrowser:
     # ------------------------------------------------------------ синк хрома
 
     def _sync_chrome(self):
-        if self.form is None or self.tabs is None:
+        if self.form is None or self.tabs is None or self._moving:
             return
         wv = self._active_webview()
         if wv is None:
             return
         try:
+            title = self._doc_title(wv)
+            # early-out: таймер тикает каждые 700 мс и продолжает тикать в
+            # модальном цикле перетаскивания; каждый пасс с записью в дюжину
+            # контролов = перерисовки = лаги при перемещении окна. Ничего не
+            # изменилось — выходим, не трогая ни один контрол.
+            sig = (str(wv.Source), bool(wv.CanGoBack), bool(wv.CanGoForward),
+                   title, self.form.ActiveControl is self.omnibox,
+                   self._bookmarks.has(str(wv.Source)))
+            if sig == self._chrome_sig:
+                return
+            self._chrome_sig = sig
             self.btn_back.Enabled = bool(wv.CanGoBack)
             self.btn_fwd.Enabled = bool(wv.CanGoForward)
             self.btn_star.Text = "★" if self._bookmarks.has(str(wv.Source)) else "☆"
             if self.form.ActiveControl is not self.omnibox:
                 self.omnibox.Text = str(wv.Source)
-            title = self._doc_title(wv)
             self.form.Text = f"{title or 'Загрузка…'} — LRed Browser"
             page = self.tabs.SelectedTab
             if page is not None and title:
                 page.Text = title
         except Exception:
             pass    # до инициализации ядра часть свойств недоступна — ок
+
+    def _set_moving(self, on):
+        """Тянем окно за заголовок или ресайзим: модальный цикл продолжает
+        качать WM_TIMER, и 700-мс синк, трогающий десяток контролов, делал
+        перемещение окна рывками (v1.1.1). На время драга синк спим."""
+        self._moving = bool(on)
+        if self._moving:
+            if self.suggest is not None and self.suggest.Visible:
+                self.suggest.Hide()
+        else:
+            self._chrome_sig = None     # после драга — принудительный пасс
+            self._sync_chrome()
+
+    def _log(self, msg):
+        """Лог в data/log.txt: у exe нет консоли — stderr никто не видит.
+        Ошибки движка и навигации должны быть diagnosable без IDE."""
+        try:
+            p = paths.data_dir() / "log.txt"
+            if p.exists() and p.stat().st_size > 1_000_000:
+                p.replace(p.with_name("log.old.txt"))
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ сессия
 

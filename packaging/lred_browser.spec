@@ -20,6 +20,8 @@ datas = [
     (os.path.join(ROOT, "libs", "WebView2Loader.dll"), "libs"),
     (os.path.join(ROOT, "assets", "icon.ico"), "assets"),
     (os.path.join(ROOT, "assets", "icon.png"), "assets"),
+    # локальная стартовая страница: __file__ пакета в бандле рядом с ней
+    (os.path.join(ROOT, "lred_browser", "start.html"), "lred_browser"),
 ]
 
 a = Analysis(

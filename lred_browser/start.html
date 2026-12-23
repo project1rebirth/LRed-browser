@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Новая вкладка</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #14171c; color: #e8eaee;
+    font-family: "Segoe UI", Arial, sans-serif;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    user-select: none;
+  }
+  .logo { width: 96px; height: 96px; margin-bottom: 18px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 6px; }
+  h1 span { color: #e0342f; }
+  #clock { font-size: 13px; color: #8a919e; margin-bottom: 26px; }
+  form { width: min(560px, 86vw); }
+  .box {
+    display: flex; background: #1e232c; border: 1px solid #2e3542;
+    border-radius: 24px; overflow: hidden;
+  }
+  .box:focus-within { border-color: #e0342f; }
+  .box input {
+    flex: 1; background: transparent; border: 0; outline: 0;
+    color: #e8eaee; font-size: 15px; padding: 13px 20px;
+  }
+  .box button {
+    background: transparent; border: 0; color: #e0342f;
+    font-size: 15px; padding: 0 18px; cursor: pointer;
+  }
+  .keys {
+    margin-top: 26px; font-size: 12.5px; color: #6f7683; text-align: center;
+    line-height: 1.9;
+  }
+  .keys b {
+    color: #aeb5c0; font-weight: 600;
+    background: #1e232c; border: 1px solid #2e3542;
+    border-radius: 5px; padding: 1px 7px; margin: 0 2px;
+  }
+</style>
+</head>
+<body>
+  <!-- тот же знак, что и иконка: тёмный тайл, окно с тулбаром, красная L -->
+  <svg class="logo" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="#14171c" stroke="#303642" stroke-width="2"/>
+    <rect x="24" y="36" width="80" height="66" rx="8" fill="#f5f6f8"/>
+    <rect x="24" y="36" width="80" height="17" rx="8" fill="#e0e4ec"/>
+    <rect x="24" y="48" width="80" height="5" fill="#e0e4ec"/>
+    <circle cx="34" cy="44.5" r="2.6" fill="#e0342f"/>
+    <circle cx="42" cy="44.5" r="2.6" fill="#9aa0ab"/>
+    <circle cx="50" cy="44.5" r="2.6" fill="#9aa0ab"/>
+    <rect x="50" y="58" width="11" height="31" rx="3" fill="#e0342f"/>
+    <rect x="50" y="78" width="26" height="11" rx="3" fill="#e0342f"/>
+  </svg>
+
+  <h1>LRed <span>Browser</span></h1>
+  <div id="clock">&nbsp;</div>
+
+  <form action="https://duckduckgo.com/" method="get">
+    <div class="box">
+      <input name="q" type="text" placeholder="Поиск в DuckDuckGo или адрес сайта" autofocus>
+      <button type="submit">→</button>
+    </div>
+  </form>
+
+  <div class="keys">
+    <b>Ctrl+T</b> новая вкладка &nbsp;·&nbsp; <b>Ctrl+W</b> закрыть &nbsp;·&nbsp;
+    <b>Ctrl+Shift+T</b> вернуть закрытую &nbsp;·&nbsp; <b>Ctrl+L</b> адресная строка<br>
+    <b>Ctrl+D</b> в закладки &nbsp;·&nbsp; <b>Ctrl+1..9</b> вкладка по номеру &nbsp;·&nbsp;
+    <b>F11</b> полный экран &nbsp;·&nbsp; <b>Ctrl+H</b> история
+  </div>
+
+<script>
+  function tick() {
+    var d = new Date();
+    var wd = ['воскресенье','понедельник','вторник','среда','четверг','пятница','суббота'][d.getDay()];
+    document.getElementById('clock').textContent =
+      wd + ', ' + d.toLocaleDateString('ru-RU') + ' · ' +
+      d.toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'});
+  }
+  tick();
+  setInterval(tick, 15000);
+</script>
+</body>
+</html>

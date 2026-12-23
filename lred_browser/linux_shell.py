@@ -52,6 +52,24 @@ _DIGITS.update({k: i + 1 for i, k in enumerate(
      Gdk.KEY_KP_6, Gdk.KEY_KP_7, Gdk.KEY_KP_8, Gdk.KEY_KP_9))})
 
 
+def _start_url(settings):
+    """about:start -> локальная стартовая страница start.html из пакета
+    (paths.start_page_uri); пусто -> то же; иначе как задано в настройках."""
+    hp = str(settings.get("homepage") or "").strip()
+    if hp in ("", "about:start"):
+        return paths.start_page_uri() or "about:blank"
+    return hp
+
+
+def _start_url(settings):
+    """about:start -> локальная стартовая страница start.html из пакета
+    (paths.start_page_uri); пусто -> то же; иначе как задано в настройках."""
+    hp = str(settings.get("homepage") or "").strip()
+    if hp in ("", "about:start"):
+        return paths.start_page_uri() or "about:blank"
+    return hp
+
+
 class LinuxBrowser:
     """Окно браузера: тулбар + панель закладок + Notebook вкладок + статус."""
 
@@ -95,7 +113,8 @@ class LinuxBrowser:
         self.btn_reload = self._btn("⟳", "Обновить (F5)", self._on_reload)
         self.btn_home = self._btn("⌂", "Домашняя страница", self._on_home)
         self.btn_star = self._btn("☆", "Закладка (Ctrl+D)", self._on_star)
-        btn_tab = self._btn("+", "Новая вкладка (Ctrl+T)", lambda *a: self.add_tab())
+        btn_tab = self._btn("+", "Новая вкладка (Ctrl+T)",
+                            lambda *a: self.add_tab(_start_url(self.settings)))
         self.omnibox = Gtk.Entry()
         self.omnibox.set_placeholder_text("Адрес или поиск…")
         self.omnibox.set_hexpand(True)
@@ -185,7 +204,7 @@ class LinuxBrowser:
                 self.notebook.set_current_page(active)
                 opened = True
         if not opened and not self.smoke_url:
-            self.add_tab(self.settings["homepage"])
+            self.add_tab(_start_url(self.settings))
 
         # автосохранение сессии/истории: краш или kill больше не
         # теряет открытые вкладки
@@ -363,7 +382,7 @@ class LinuxBrowser:
         self.closed.push(d.get("url") or wv.get_uri() or "")
         self.notebook.remove_page(idx)
         if self.notebook.get_n_pages() == 0:
-            self.add_tab(self.settings["homepage"])   # браузер без вкладок не живёт
+            self.add_tab(_start_url(self.settings))   # браузер без вкладок не живёт
         self._sync_chrome()
 
     def _on_notebook_button(self, _nb, event):
@@ -430,7 +449,7 @@ class LinuxBrowser:
     def _on_home(self, *_):
         wv = self._active_webview()
         if wv:
-            wv.load_uri(self.settings["homepage"])
+            wv.load_uri(_start_url(self.settings))
 
     def _on_omnibox_activate(self, _entry):
         wv = self._active_webview()
@@ -663,7 +682,7 @@ class LinuxBrowser:
             self._reopen_closed()
             return True
         if ctrl and key in (Gdk.KEY_T, Gdk.KEY_t):
-            self.add_tab()
+            self.add_tab(_start_url(self.settings))
             return True
         if ctrl and key in (Gdk.KEY_W, Gdk.KEY_w):
             wv = self._active_webview()

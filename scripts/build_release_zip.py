@@ -93,6 +93,9 @@ def collect(name: str, extra_files: dict, with_libs: bool = True) -> Path:
             z.write(REPO / rel, f"LRedBrowser-{VERSION}/{rel}")
         for py in sorted((REPO / PKG).glob("*.py")):
             z.write(py, f"LRedBrowser-{VERSION}/{PKG}/{py.name}")
+        start_html = REPO / PKG / "start.html"
+        if start_html.is_file():
+            z.write(start_html, f"LRedBrowser-{VERSION}/{PKG}/start.html")
         if with_libs and (REPO / "libs").is_dir():
             for dll in sorted((REPO / "libs").iterdir()):
                 z.write(dll, f"LRedBrowser-{VERSION}/libs/{dll.name}")

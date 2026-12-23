@@ -48,3 +48,21 @@ def download_dir():
     """Каталог загрузок: ~/Downloads, если существует, иначе домашний каталог."""
     dl = Path.home() / "Downloads"
     return dl if dl.is_dir() else Path.home()
+
+
+def start_page():
+    """Локальная стартовая страница start.html: рядом с модулем пакета —
+    и в исходниках, и в zip-сборках, и внутри exe (sys._MEIPASS/lred_browser/).
+    Не найдена — None: оболочки тогда используют about:blank, не падают."""
+    for cand in (Path(__file__).resolve().parent / "start.html",
+                 getattr(sys, "_MEIPASS", None) and
+                 (Path(sys._MEIPASS) / "lred_browser" / "start.html")):
+        if cand and cand.is_file():
+            return cand
+    return None
+
+
+def start_page_uri():
+    """file:// URI стартовой страницы или None."""
+    p = start_page()
+    return p.as_uri() if p else None

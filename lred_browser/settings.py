@@ -26,7 +26,9 @@ ENGINE_NAMES = {
 
 DEFAULTS = {
     "search_engine": "duckduckgo",
-    "homepage": "https://duckduckgo.com",
+    # локальная стартовая страница (start.html в пакете): открывается
+    # мгновенно и без сети; поисковая строка там отправляет в DuckDuckGo
+    "homepage": "about:start",
     "session_restore": True,
     "history_limit": 500,      # записей; 0 = не помнить историю
     "downloads_ask": False,    # v1: качать сразу в Downloads без вопросов
